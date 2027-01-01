@@ -1,7 +1,13 @@
 #include "gifler_app/MainWindow.h"
 #include "gifler_core/AspectRatio.h"
+#include "gifler_editor/EditorWindow.h"
+#include "gifler_win32/WindowRegion.h"
 #include "gifler_win32/WicImageWriter.h"
+#include "gifler_record/DiskFrameSpool.h"
 #include <CommCtrl.h>
+#include <ShlObj.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 #include <chrono>
 #include <iostream>
 #include <cstring>
@@ -10,6 +16,369 @@
 
 namespace gifler::app {
 struct MainWindowTestAccess {
+    static bool screenshot_test(MainWindow& app, const std::filesystem::path& directory,
+                                gifler::core::PixelRect expected, COLORREF color) {
+        const auto capture = [&] {
+            app.start_screenshot(directory / L"screenshots");
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+            while (app.screenshotThread_.joinable() && std::chrono::steady_clock::now() < deadline) {
+                MSG message{};
+                while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return !app.screenshotThread_.joinable() && app.screenshotNoticeVisible_ &&
+                   IsWindowEnabled(GetDlgItem(app.hwnd_, MainWindow::ScreenshotNotice)) &&
+                   app.latestScreenshot_.extension() == L".png";
+        };
+        SendMessageW(app.hwnd_, WM_COMMAND, MainWindow::OutputCustom + 100, 0);
+        app.preparedMediaPath_ = L"previous.gif";
+        SendMessageW(app.hwnd_, WM_COMMAND, MainWindow::OutputCustom + 50, 0);
+        if (!app.preparedMediaPath_.empty() || app.make_gif_request({}).outputPercent != 50 ||
+            app.make_video_request({}).width != (app.active_frames().front().width + 1) / 2 ||
+            !(GetMenuState(app.outputMenu_, MainWindow::OutputCustom + 50, MF_BYCOMMAND) & MF_CHECKED)) return false;
+        expected.width = (expected.width + 1) / 2;
+        expected.height = (expected.height + 1) / 2;
+        if (!capture()) return false;
+        SendMessageW(app.hwnd_, WM_COMMAND, MainWindow::OutputCustom + 100, 0);
+        if (app.make_video_request({}).width != app.active_frames().front().width) return false;
+        const auto first = app.latestScreenshot_;
+        if (!capture() || first == app.latestScreenshot_ || !std::filesystem::exists(first)) return false;
+
+        const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        if (FAILED(com) && com != RPC_E_CHANGED_MODE) return false;
+        struct ComGuard { bool initialized; ~ComGuard() { if (initialized) CoUninitialize(); } } guard{SUCCEEDED(com)};
+        using Microsoft::WRL::ComPtr;
+        ComPtr<IWICImagingFactory> factory;
+        ComPtr<IWICBitmapDecoder> decoder;
+        ComPtr<IWICBitmapFrameDecode> frame;
+        ComPtr<IWICFormatConverter> converter;
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
+            FAILED(factory->CreateDecoderFromFilename(first.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder)) ||
+            FAILED(decoder->GetFrame(0, &frame)) ||
+            FAILED(factory->CreateFormatConverter(&converter)) ||
+            FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
+                                         nullptr, 0, WICBitmapPaletteTypeCustom))) return false;
+        UINT width = 0, height = 0;
+        WICRect center{expected.width / 2, expected.height / 2, 1, 1};
+        BYTE pixel[4]{};
+        const bool pixelsOk = SUCCEEDED(frame->GetSize(&width, &height)) &&
+                              width == static_cast<UINT>(expected.width) && height == static_cast<UINT>(expected.height) &&
+                              SUCCEEDED(converter->CopyPixels(&center, 4, 4, pixel)) &&
+                              RGB(pixel[2], pixel[1], pixel[0]) == color && pixel[3] == 255;
+        app.layout_chrome(app.scaled(120), app.scaled(65));
+        const bool compactOk = app.screenshotNoticeCompact_ &&
+            (GetWindowLongPtrW(GetDlgItem(app.hwnd_, MainWindow::ScreenshotNotice), GWL_STYLE) & WS_VISIBLE);
+        SendMessageW(app.hwnd_, WM_TIMER, 3003, 0);
+        const bool dismissed = !app.screenshotNoticeVisible_ &&
+            !(GetMenuState(app.commandMenu_, MainWindow::RevealScreenshot, MF_BYCOMMAND) & MF_GRAYED);
+        const bool ok = pixelsOk && compactOk && dismissed;
+        std::cout << (ok ? "Screenshot PNG dimensions, pixels, unique names, and header controls passed.\n"
+                         : "Screenshot PNG or header verification failed.\n");
+        return ok;
+    }
+
+    static bool video_drop_test(MainWindow& app, const std::filesystem::path& source,
+                                const std::filesystem::path& directory) {
+        if (!(GetWindowLongPtrW(app.hwnd_, GWL_EXSTYLE) & WS_EX_ACCEPTFILES)) return false;
+        const auto path = std::filesystem::absolute(source).wstring();
+        const auto drop = GlobalAlloc(GHND, sizeof(DROPFILES) + (path.size() + 2) * sizeof(wchar_t));
+        if (!drop) return false;
+        const auto data = static_cast<DROPFILES*>(GlobalLock(drop));
+        if (!data) {
+            GlobalFree(drop);
+            return false;
+        }
+        data->pFiles = sizeof(DROPFILES);
+        data->fWide = TRUE;
+        std::memcpy(data + 1, path.c_str(), (path.size() + 1) * sizeof(wchar_t));
+        GlobalUnlock(drop);
+        const auto priorFormat = app.selectedExportFormat_;
+        const auto priorTarget = app.settings_.target.displayTargetMb;
+        const auto pump = [&] {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(3);
+            while (app.saving_ && std::chrono::steady_clock::now() < deadline) {
+                MSG message{};
+                while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            return !app.saving_;
+        };
+        SendMessageW(app.hwnd_, WM_DROPFILES, reinterpret_cast<WPARAM>(drop), 0);
+        if (!app.importing_ || !IsWindowEnabled(app.hwnd_) || !pump()) return false;
+        const auto frameCount = app.active_frames().size();
+        if (frameCount < 2 || app.importedSource_ != path || !app.previewMode_ ||
+            app.recorder_.state() != gifler::record::RecorderState::Completed ||
+            !app.active_frames().front().storedPixels || app.active_frames().front().durationTicks <= 0 ||
+            !IsWindowEnabled(GetDlgItem(app.hwnd_, MainWindow::PlayButton)) ||
+            !IsWindowEnabled(GetDlgItem(app.hwnd_, MainWindow::SaveButton)) ||
+            !IsWindowEnabled(GetDlgItem(app.hwnd_, MainWindow::CopyGifButton)) ||
+            app.selectedExportFormat_ != priorFormat || app.settings_.target.displayTargetMb != priorTarget) return false;
+        const auto revision = app.recordingRevision_;
+        app.start_import(directory / L"missing.mp4");
+        if (!pump() || app.recordingRevision_ != revision || app.active_frames().size() != frameCount) return false;
+        app.start_import(source);
+        SendMessageW(app.hwnd_, WM_COMMAND, MainWindow::SaveButton, 0);
+        if (!pump() || !app.cancelExport_ || app.recordingRevision_ != revision || app.active_frames().size() != frameCount) return false;
+
+        HDC dc = CreateCompatibleDC(nullptr);
+        SendMessageW(app.hwnd_, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT);
+        if (dc) DeleteDC(dc);
+        if (!app.decodedPreviewFrame_ || app.previewPixels_.empty()) return false;
+        SendMessageW(app.hwnd_, WM_COMMAND, MainWindow::PlayButton, 0);
+        if (!app.previewPlaying_) return false;
+        SendMessageW(app.hwnd_, WM_COMMAND, MainWindow::PlayButton, 0);
+
+        SendMessageW(app.hwnd_, WM_COMMAND, MainWindow::ExportSocialMp4, 0);
+        SendMessageW(app.hwnd_, WM_COMMAND, MainWindow::Target10, 0);
+        app.start_export(source, false);
+        if (app.saving_ || app.statusText_.find(L"different output filename") == std::wstring::npos) return false;
+        const auto output = directory / L"imported-toolbar-export.mp4";
+        app.start_export(output, false);
+        if (!pump() || !app.saveResultSuccess_ || app.preparedMediaPath_ != output) {
+            std::wcerr << app.statusText_ << L"\n";
+            return false;
+        }
+        const auto bytes = std::filesystem::file_size(output);
+        std::cout << "Native video drop loaded " << frameCount << " frames at " << app.recorder_.recorded_fps()
+                  << " FPS and exported " << bytes << " bytes via the original Save path.\n";
+        return bytes > 0 && bytes < 10'000'000 && app.active_frames().size() == frameCount;
+    }
+
+    static bool playback_test(MainWindow& app, const std::filesystem::path& directory) {
+        app.dpi_ = 96;
+        app.refresh_fonts();
+        app.settings_.captureAspectRatio = 0;
+        SetWindowPos(app.hwnd_, nullptr, 100, 100, 660, 390, SWP_NOZORDER | SWP_NOACTIVATE);
+        app.layout();
+        gifler::record::DiskFrameSpool spool;
+        std::vector<gifler::core::BgraFrame> frames;
+        for (const std::uint32_t color : {0xffe02020u, 0xff20c040u}) {
+            gifler::core::BgraFrame frame;
+            frame.width = 160; frame.height = 90; frame.stride = 640;
+            frame.timestampTicks = static_cast<std::int64_t>(frames.size()) * 1'000'000;
+            frame.durationTicks = 1'000'000;
+            frame.pixels.resize(frame.stride * frame.height);
+            for (std::size_t i = 0; i < frame.pixels.size(); i += 4) std::memcpy(frame.pixels.data() + i, &color, 4);
+            frame.storedPixels = spool.append(frame.pixels);
+            std::vector<std::byte>().swap(frame.pixels);
+            frames.push_back(std::move(frame));
+        }
+        auto previous = std::move(app.editedFrames_);
+        app.apply_edited_frames(std::move(frames));
+        SendMessageW(app.hwnd_, WM_COMMAND, MainWindow::PlayButton, 0);
+        bool ok = app.previewPlaying_ && app.previewMode_;
+        const auto hole = app.viewfinder_client_rect();
+        const POINT center{hole.x + hole.width / 2, hole.y + hole.height / 2};
+        for (int i = 0; i < 40; ++i) {
+            const int elapsed = i * 40 + 20;
+            app.previewEpoch_ = std::chrono::steady_clock::now() - std::chrono::milliseconds(elapsed);
+            SendMessageW(app.hwnd_, WM_TIMER, 3001, 0);
+            InvalidateRect(app.hwnd_, nullptr, FALSE);
+            // The smoke window is hidden; explicitly exercise its production WM_PAINT path.
+            SendMessageW(app.hwnd_, WM_PAINT, 0, 0);
+            const auto expected = (elapsed / 100) % 2 ? RGB(32, 192, 64) : RGB(224, 32, 32);
+            const auto bufferPixel = app.backBuffer_.dc() ? GetPixel(app.backBuffer_.dc(), center.x, center.y) : CLR_INVALID;
+            if (bufferPixel != expected)
+                std::cout << "Playback sample " << i << ": expected=" << expected << ", buffer=" << bufferPixel
+                          << ", index=" << app.previewFrameIndex_ << "\n";
+            ok = bufferPixel == expected && ok;
+        }
+        SendMessageW(app.hwnd_, WM_COMMAND, MainWindow::PlayButton, 0);
+        ok = !app.previewPlaying_ && app.previewMode_ && ok;
+        std::cout << "Playback pause state: playing=" << app.previewPlaying_ << ", preview=" << app.previewMode_ << "\n";
+        const auto paused = app.previewFrameIndex_;
+        SendMessageW(app.hwnd_, WM_TIMER, 3001, 0);
+        ok = app.previewFrameIndex_ == paused && ok;
+        SendMessageW(app.hwnd_, WM_COMMAND, MainWindow::PlayButton, 0);
+        ok = app.previewPlaying_ && ok;
+        app.stop_preview_playback();
+        ok = screenshot_test(app, directory, hole, app.previewFrameIndex_ ? RGB(32, 192, 64) : RGB(224, 32, 32)) && ok;
+
+        RECT client{};
+        GetClientRect(app.hwnd_, &client);
+        BITMAPINFO info{};
+        info.bmiHeader = {sizeof(BITMAPINFOHEADER), client.right, -client.bottom, 1, 32, BI_RGB};
+        void* bits = nullptr;
+        HDC dc = CreateCompatibleDC(nullptr);
+        HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (bitmap) {
+            const auto old = SelectObject(dc, bitmap);
+            SendMessageW(app.hwnd_, WM_PRINT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT | PRF_CHILDREN);
+            gifler::core::BgraFrame image;
+            image.width = client.right; image.height = client.bottom; image.stride = client.right * 4;
+            image.pixels.resize(static_cast<std::size_t>(image.stride) * image.height);
+            std::memcpy(image.pixels.data(), bits, image.pixels.size());
+            gifler::core::force_opaque_alpha(image);
+            ok = win32::save_bgra_frame_as_png(image, directory / L"playback-disk-backed.png") && ok;
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+        } else ok = false;
+        DeleteDC(dc);
+
+        app.show_playback_volume();
+        const auto popup = app.volumePopup_.window();
+        HWND slider = popup ? GetDlgItem(popup, 1) : nullptr;
+        ok = popup && slider && IsWindowVisible(popup) && ok;
+        std::cout << "Volume popup: created=" << (popup != nullptr) << ", slider=" << (slider != nullptr)
+                  << ", visible=" << IsWindowVisible(popup) << "\n";
+        SendMessageW(slider, TBM_SETPOS, TRUE, 35);
+        SendMessageW(popup, WM_HSCROLL, TB_THUMBTRACK, reinterpret_cast<LPARAM>(slider));
+        ok = app.settings_.playbackVolume == 35 && ok;
+        SendMessageW(slider, TBM_SETPOS, TRUE, 0);
+        SendMessageW(popup, WM_HSCROLL, TB_ENDTRACK, reinterpret_cast<LPARAM>(slider));
+        ok = app.settings_.playbackVolume == 0 &&
+             gifler::core::load_settings_or_defaults(app.settingsPath_).playbackVolume == 0 && ok;
+        SendMessageW(slider, TBM_SETPOS, TRUE, 100);
+        SendMessageW(popup, WM_HSCROLL, TB_ENDTRACK, reinterpret_cast<LPARAM>(slider));
+        SendMessageW(popup, WM_ACTIVATE, WA_INACTIVE, 0);
+        ok = !IsWindowVisible(popup) && ok;
+        app.volumePopup_.close();
+        app.editedFrames_ = std::move(previous);
+        app.previewMode_ = false;
+        app.previewPausedTicks_ = 0;
+        app.decodedPreviewFrame_.reset();
+        app.previewPixels_.clear();
+        app.update_menu_state();
+        app.apply_capture_or_preview_region();
+        std::cout << (ok ? "Disk-backed playback pixels, catch-up timing, pause/resume, and volume/mute controls passed.\n"
+                          : "Playback/volume checks FAILED.\n");
+        return ok;
+    }
+    static bool window_fit_test(MainWindow& app) {
+        MONITORINFO monitor{sizeof(monitor)};
+        if (!GetMonitorInfoW(MonitorFromWindow(app.hwnd_, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
+        const int x = monitor.rcWork.left + 80, y = monitor.rcWork.top + 100;
+        HWND target = CreateWindowExW(WS_EX_TOPMOST, L"STATIC", L"Gifler window fit test", WS_POPUP | WS_VISIBLE,
+            x, y, 320, 180, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!target) return false;
+        const POINT point{x + 20, y + 20};
+        bool ok = win32::window_under_point_excluding(point, app.hwnd_) == target;
+        HWND owned = CreateWindowExW(WS_EX_TOPMOST, L"STATIC", L"Gifler owned test", WS_POPUP | WS_VISIBLE,
+            x, y, 320, 180, app.hwnd_, nullptr, GetModuleHandleW(nullptr), nullptr);
+        ok = owned && win32::window_under_point_excluding(point, app.hwnd_) == target && ok;
+        if (owned) DestroyWindow(owned);
+        app.dpi_ = 96;
+        app.refresh_fonts();
+        app.settings_.captureAspectRatio = 1;
+        const auto before = app.current_capture_rect();
+        app.windowMoved_ = true;
+        app.finish_window_drag(point, false);
+        ok = app.current_capture_rect() == before && ok;
+        app.windowMoved_ = false;
+        app.finish_window_drag(point, true);
+        ok = app.current_capture_rect() == before && ok;
+        app.windowMoved_ = true;
+        SendMessageW(app.hwnd_, WM_CANCELMODE, 0, 0);
+        app.finish_window_drag(point, true);
+        ok = app.current_capture_rect() == before && ok;
+        RECT moving{};
+        SendMessageW(app.hwnd_, WM_ENTERSIZEMOVE, 0, 0);
+        SendMessageW(app.hwnd_, WM_MOVING, 0, reinterpret_cast<LPARAM>(&moving));
+        app.finish_window_drag(point, true);
+        const auto expected = win32::visible_window_bounds(target);
+        ok = expected && app.current_capture_rect() == *expected && app.settings_.captureAspectRatio == 0 && ok;
+        ok = gifler::core::load_settings_or_defaults(app.settingsPath_).captureAspectRatio == 0 && ok;
+        for (const unsigned dpi : {96u, 120u, 144u, 192u}) {
+            app.dpi_ = dpi;
+            app.refresh_fonts();
+            ok = app.fit_to_window(target) && app.current_capture_rect() == *expected && ok;
+        }
+        app.recording_ = true;
+        ok = !app.fit_to_window(target) && ok;
+        app.recording_ = false;
+        app.saving_ = true;
+        ok = !app.fit_to_window(target) && ok;
+        app.saving_ = false;
+        ok = !app.fit_to_window(app.hwnd_) && ok;
+        ShowWindow(target, SW_HIDE);
+        ok = !app.fit_to_window(target) && win32::window_under_point_excluding(point, app.hwnd_) != target && ok;
+        ShowWindow(target, SW_SHOWNOACTIVATE);
+        SetWindowPos(target, HWND_TOPMOST, monitor.rcWork.left, monitor.rcWork.top,
+            monitor.rcWork.right - monitor.rcWork.left, monitor.rcWork.bottom - monitor.rcWork.top, SWP_NOACTIVATE);
+        ok = app.fit_to_window(target) && ok;
+        RECT outer{};
+        GetWindowRect(app.hwnd_, &outer);
+        ok = outer.left >= monitor.rcWork.left && outer.top >= monitor.rcWork.top &&
+             outer.right <= monitor.rcWork.right && outer.bottom <= monitor.rcWork.bottom && ok;
+        DestroyWindow(target);
+        ok = !app.fit_to_window(target) && ok;
+        app.dpi_ = 96;
+        app.refresh_fonts();
+        std::cout << (ok ? "Ctrl-drag target selection, exact capture fit, DPI, busy guards, and screen-edge checks passed.\n" : "Ctrl-drag checks FAILED.\n");
+        return ok;
+    }
+    static bool editor_test(MainWindow& app, const std::filesystem::path& directory) {
+        std::vector<gifler::core::BgraFrame> frames;
+        for (const std::uint32_t color : {0xff000000u, 0xffe02020u, 0xff20c040u, 0xff2050e0u}) {
+            gifler::core::BgraFrame frame;
+            frame.width = 160; frame.height = 90; frame.stride = 640;
+            frame.timestampTicks = static_cast<std::int64_t>(frames.size()) * 1'000'000;
+            frame.durationTicks = 1'000'000;
+            frame.pixels.resize(frame.stride * frame.height);
+            for (std::size_t i = 0; i < frame.pixels.size(); i += 4) std::memcpy(frame.pixels.data() + i, &color, 4);
+            frames.push_back(std::move(frame));
+        }
+        std::vector<gifler::core::BgraFrame> edited;
+        const auto open = [&](const auto& source) {
+            gifler::editor::EditorWindow::show(app.hwnd_, source, [&](auto result) { edited = std::move(result); });
+            HWND window = nullptr;
+            EnumThreadWindows(GetCurrentThreadId(), [](HWND hwnd, LPARAM data) -> BOOL {
+                wchar_t name[64]{};
+                GetClassNameW(hwnd, name, 64);
+                if (std::wstring(name) == L"GiflerNativeEditorWindow") *reinterpret_cast<HWND*>(data) = hwnd;
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&window));
+            if (window) ShowWindow(window, SW_HIDE);
+            return window;
+        };
+        HWND editor = open(frames);
+        if (!editor) return false;
+        const auto verify = [&](HWND window, COLORREF expected, const wchar_t* name) {
+            RECT client{};
+            GetClientRect(window, &client);
+            BITMAPINFO info{};
+            info.bmiHeader = {sizeof(BITMAPINFOHEADER), client.right, -client.bottom, 1, 32, BI_RGB};
+            void* bits = nullptr;
+            HDC dc = CreateCompatibleDC(nullptr);
+            HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+            if (!bitmap) { DeleteDC(dc); return false; }
+            auto old = SelectObject(dc, bitmap);
+            SendMessageW(window, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), 0);
+            GdiFlush();
+            bool ok = GetPixel(dc, client.right / 2, 150) == expected && GetPixel(dc, 70, 320) == expected;
+            gifler::core::BgraFrame image;
+            image.width = client.right; image.height = client.bottom; image.stride = client.right * 4;
+            image.pixels.resize(static_cast<std::size_t>(image.stride) * image.height);
+            std::memcpy(image.pixels.data(), bits, image.pixels.size());
+            for (std::size_t i = 3; i < image.pixels.size(); i += 4) image.pixels[i] = std::byte{255};
+            ok = gifler::win32::save_bgra_frame_as_png(image, directory / name) && ok;
+            SelectObject(dc, old); DeleteObject(bitmap); DeleteDC(dc);
+            return ok;
+        };
+        bool ok = verify(editor, RGB(0, 0, 0), L"editor-original.png");
+        SendMessageW(editor, WM_COMMAND, 2103, 0);
+        ok = verify(editor, RGB(224, 32, 32), L"editor-delete-first.png") && ok;
+        SendMessageW(editor, WM_COMMAND, 2103, 0);
+        ok = verify(editor, RGB(32, 192, 64), L"editor-delete-again.png") && ok;
+        SendMessageW(editor, WM_COMMAND, 2106, 0);
+        ok = edited.size() == 2 && edited.front().pixels == frames[2].pixels && ok;
+        DestroyWindow(editor);
+        editor = open(edited);
+        if (!editor) return false;
+        ok = verify(editor, RGB(32, 192, 64), L"editor-reopened.png") && ok;
+        DestroyWindow(editor);
+        editor = open(frames);
+        if (!editor) return false;
+        SendMessageW(editor, WM_COMMAND, 2104, 0);
+        SendMessageW(editor, WM_COMMAND, 2106, 0);
+        ok = edited.size() == 2 && edited[0].pixels == frames[0].pixels && edited[1].pixels == frames[2].pixels && ok;
+        SendMessageW(editor, WM_COMMAND, 2104, 0);
+        SendMessageW(editor, WM_COMMAND, 2106, 0);
+        ok = edited.size() == 1 && edited[0].pixels == frames[0].pixels && ok;
+        DestroyWindow(editor);
+        std::cout << (ok ? "Editor first-frame pixels, repeated deletion, apply, and reopen passed.\n" : "Editor first-frame checks FAILED.\n");
+        return ok;
+    }
     static bool aspect_test(MainWindow& app) {
         bool ok = true;
         for (const unsigned dpi : {96u, 120u, 144u, 192u}) {
@@ -203,8 +572,9 @@ struct MainWindowTestAccess {
                   hit(width - app.scaled(18), height - app.scaled(4), HTBOTTOMRIGHT) && success;
         DeleteObject(region);
         RECT previous{};
-        for (int id : {MainWindow::RecButton, MainWindow::FpsButton, MainWindow::FormatButton,
-                       MainWindow::PlayButton, MainWindow::CopyGifButton, MainWindow::SaveButton, MainWindow::MoreButton}) {
+        for (int id : {MainWindow::RecButton, MainWindow::PauseRecordingButton, MainWindow::FpsButton, MainWindow::FormatButton,
+                       MainWindow::PlayButton, MainWindow::CopyGifButton, MainWindow::SaveButton, MainWindow::VolumeButton,
+                       MainWindow::CursorButton, MainWindow::AudioButton, MainWindow::MoreButton}) {
             if (!(GetWindowLongPtrW(GetDlgItem(app.hwnd_, id), GWL_STYLE) & WS_VISIBLE)) continue;
             RECT rect{};
             GetWindowRect(GetDlgItem(app.hwnd_, id), &rect);
@@ -271,6 +641,15 @@ struct MainWindowTestAccess {
 
     static bool chrome_test(MainWindow& app, const std::filesystem::path& directory) {
         bool ok = GetMenu(app.hwnd_) == nullptr;
+        for (const int id : {MainWindow::RecButton, MainWindow::FpsButton, MainWindow::FormatButton,
+                 MainWindow::PlayButton, MainWindow::CopyGifButton, MainWindow::SaveButton,
+                 MainWindow::CursorButton, MainWindow::AudioButton, MainWindow::MoreButton, MainWindow::CloseButton}) {
+            HWND control = GetDlgItem(app.hwnd_, id);
+            SendMessageW(control, WM_MOUSEMOVE, 0, 0);
+            ok = app.hoveredControl_ == id && ok;
+            SendMessageW(control, WM_MOUSELEAVE, 0, 0);
+            ok = app.hoveredControl_ == 0 && ok;
+        }
         for (int fps : {5, 10, 15, 24, 30, 48, 60, 120}) {
             SendMessageW(app.hwnd_, WM_COMMAND, 1100 + fps, 0);
             ok = app.selectedFps_ == fps && (GetMenuState(app.fpsMenu_, 1100 + fps, MF_BYCOMMAND) & MF_CHECKED) && ok;
@@ -289,13 +668,30 @@ struct MainWindowTestAccess {
         app.recording_ = true;
         app.refresh_chrome();
         SendMessageW(app.hwnd_, WM_COMMAND, MainWindow::Fps60, 0);
-        ok = app.selectedFps_ == 77 && !IsWindowEnabled(GetDlgItem(app.hwnd_, MainWindow::FpsButton)) && ok;
+        const bool cursor = app.captureCursor_;
+        SendMessageW(app.hwnd_, WM_COMMAND, MainWindow::CursorButton, 0);
+        SendMessageW(app.hwnd_, WM_COMMAND, MainWindow::AudioButton, 0);
+        ok = app.selectedFps_ == 77 && app.captureCursor_ == cursor && app.settings_.captureAudio &&
+             !IsWindowEnabled(GetDlgItem(app.hwnd_, MainWindow::CursorButton)) &&
+             !IsWindowEnabled(GetDlgItem(app.hwnd_, MainWindow::AudioButton)) &&
+             !IsWindowEnabled(GetDlgItem(app.hwnd_, MainWindow::FpsButton)) && ok;
         app.recording_ = false;
         app.select_fps(60);
         ok = render(app, directory / L"chrome-660-100.png", 660, 390, 96) && ok;
+        ok = (GetWindowLongPtrW(GetDlgItem(app.hwnd_, MainWindow::CursorButton), GWL_STYLE) & WS_VISIBLE) && ok;
+        ok = (GetWindowLongPtrW(GetDlgItem(app.hwnd_, MainWindow::AudioButton), GWL_STYLE) & WS_VISIBLE) && ok;
+        SendMessageW(GetDlgItem(app.hwnd_, MainWindow::CopyGifButton), WM_MOUSEMOVE, 0, 0);
+        ok = render(app, directory / L"chrome-hover-copy.png", 660, 390, 96) && ok;
+        SendMessageW(GetDlgItem(app.hwnd_, MainWindow::CopyGifButton), WM_MOUSELEAVE, 0, 0);
+        SendMessageW(GetDlgItem(app.hwnd_, MainWindow::CursorButton), WM_MOUSEMOVE, 0, 0);
+        ok = render(app, directory / L"chrome-hover-mouse.png", 660, 390, 96) && ok;
+        SendMessageW(GetDlgItem(app.hwnd_, MainWindow::CursorButton), WM_MOUSELEAVE, 0, 0);
+        ok = app.hoveredControl_ == 0 && ok;
         ok = render(app, directory / L"chrome-360-100.png", 360, 220, 96) && ok;
         app.select_fps(240);
         ok = render(app, directory / L"chrome-248-100.png", 248, 140, 96) && ok;
+        ok = !(GetWindowLongPtrW(GetDlgItem(app.hwnd_, MainWindow::CursorButton), GWL_STYLE) & WS_VISIBLE) && ok;
+        ok = !(GetWindowLongPtrW(GetDlgItem(app.hwnd_, MainWindow::AudioButton), GWL_STYLE) & WS_VISIBLE) && ok;
         ok = render(app, directory / L"chrome-248-150.png", 372, 210, 144) && ok;
         ok = render(app, directory / L"chrome-290-100.png", 290, 170, 96) && ok;
         ok = render(app, directory / L"chrome-290-125.png", 363, 212, 120) && ok;
@@ -317,30 +713,12 @@ struct MainWindowTestAccess {
         return ok;
     }
 
-    static bool run(const std::filesystem::path& directory) {
+    static bool run(const std::filesystem::path& directory, const std::filesystem::path& videoDrop = {}) {
         MainWindow app;
         if (!app.create(GetModuleHandleW(nullptr), SW_HIDE)) {
             std::cout << "App create failed: " << GetLastError() << "\n";
             return false;
         }
-        bool tooltipPresent = false;
-        EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM value) -> BOOL {
-            wchar_t name[64]{};
-            GetClassNameW(window, name, 64);
-            if (_wcsicmp(name, TOOLTIPS_CLASSW) == 0) *reinterpret_cast<bool*>(value) = true;
-            return TRUE;
-        }, reinterpret_cast<LPARAM>(&tooltipPresent));
-        std::cout << (tooltipPresent ? "Unexpected tooltip window created.\n" : "No tooltip windows created.\n");
-        const bool chromeOk = !tooltipPresent && aspect_test(app) && chrome_test(app, directory) && resize_test(app, directory);
-        std::cout << (chromeOk ? "Chrome, geometry, DPI, FPS, and settings checks passed.\n" : "Chrome checks FAILED.\n");
-        gifler::record::RecorderSettings settings;
-        settings.fps = 30;
-        app.recorder_.start_synthetic(settings, 320, 180);
-        std::this_thread::sleep_for(std::chrono::milliseconds(350));
-        app.recorder_.stop();
-        const auto frames = app.active_frames().size();
-        app.selectedExportFormat_ = 0;
-        app.start_export(directory / L"window-export.gif", false);
         const auto pump = [&] {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
             while (app.saving_ && std::chrono::steady_clock::now() < deadline) {
@@ -353,25 +731,113 @@ struct MainWindowTestAccess {
             }
             return !app.saving_;
         };
+        bool tooltipPresent = false;
+        EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM value) -> BOOL {
+            wchar_t name[64]{};
+            GetClassNameW(window, name, 64);
+            if (_wcsicmp(name, TOOLTIPS_CLASSW) == 0) *reinterpret_cast<bool*>(value) = true;
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&tooltipPresent));
+        std::cout << (tooltipPresent ? "Unexpected tooltip window created.\n" : "No tooltip windows created.\n");
+        const bool chromeOk = !tooltipPresent && aspect_test(app) && chrome_test(app, directory) && resize_test(app, directory) && editor_test(app, directory) && window_fit_test(app) && playback_test(app, directory);
+        std::cout << (chromeOk ? "Chrome, geometry, DPI, FPS, and settings checks passed.\n" : "Chrome checks FAILED.\n");
+        gifler::record::RecorderSettings limited;
+        limited.fps = 30;
+        limited.useDiskStorage = false;
+        limited.maxRecordingBytes = sizeof(gifler::core::BgraFrame) + 24 * 16 * 4;
+        app.recording_ = true;
+        app.recorder_.start_synthetic(limited, 24, 16);
+        SetTimer(app.hwnd_, 3002, 10, nullptr);
+        const auto limitDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (app.recording_ && std::chrono::steady_clock::now() < limitDeadline) {
+            MSG message{};
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const bool limitOk = !app.recording_ && app.recorder_.state() == gifler::record::RecorderState::MemoryLimitReached &&
+                             app.active_frames().size() == 1 && app.statusText_.find(L"memory limit") != std::wstring::npos &&
+                             IsWindowEnabled(GetDlgItem(app.hwnd_, MainWindow::SaveButton));
+        app.recorder_.stop();
+        app.recording_ = false;
+        KillTimer(app.hwnd_, 3002);
+        app.selectedExportFormat_ = 0;
+        app.start_export(directory / L"memory-limit.gif", false);
+        const bool limitExportOk = pump() && app.saveResultSuccess_ && app.active_frames().size() == 1 &&
+                                   !app.preparedMediaPath_.empty() && std::filesystem::file_size(app.preparedMediaPath_) > 0;
+        std::cout << (limitOk && limitExportOk ? "Memory-limit timer stops recording and the retained clip exports successfully.\n"
+                                              : "Memory-limit UI/export check FAILED.\n");
+        gifler::record::RecorderSettings settings;
+        settings.fps = 30;
+        app.recorder_.start_synthetic(settings, 320, 180);
+        app.recording_ = true;
+        app.refresh_chrome();
+        std::this_thread::sleep_for(std::chrono::milliseconds(140));
+        const auto pause = GetDlgItem(app.hwnd_, MainWindow::PauseRecordingButton);
+        app.layout_chrome(app.scaled(120), app.scaled(150));
+        bool pauseOk = IsWindowEnabled(pause) && (GetWindowLongPtrW(pause, GWL_STYLE) & WS_VISIBLE);
+        SendMessageW(app.hwnd_, WM_COMMAND, MainWindow::PauseRecordingButton, 0);
+        wchar_t label[64]{};
+        GetWindowTextW(pause, label, 64);
+        const auto pausedFrames = app.recorder_.captured_frames();
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        pauseOk = pauseOk && std::wstring_view(label) == L"Resume recording" &&
+                  app.recorder_.state() == gifler::record::RecorderState::Paused &&
+                  app.recorder_.captured_frames() == pausedFrames;
+        SendMessageW(app.hwnd_, WM_COMMAND, MainWindow::PauseRecordingButton, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(180));
+        GetWindowTextW(pause, label, 64);
+        pauseOk = pauseOk && std::wstring_view(label) == L"Pause recording" && app.recorder_.captured_frames() > pausedFrames;
+        SendMessageW(app.hwnd_, WM_COMMAND, MainWindow::RecButton, 0);
+        pauseOk = pauseOk && !app.recording_ && !IsWindowEnabled(pause);
+        std::cout << (pauseOk ? "Recording Pause, Resume, and Stop controls passed.\n" : "Recording pause controls FAILED.\n");
+        const auto frames = app.active_frames().size();
+        app.selectedExportFormat_ = 0;
+        app.start_export(directory / L"window-export.gif", false);
         bool success = pump() && app.saveResultSuccess_ && !app.preparedMediaPath_.empty() &&
                        std::filesystem::file_size(app.preparedMediaPath_) > 0;
+        const auto cached = app.preparedMediaPath_;
+        app.copy_media();
+        const bool copyOk = !app.saving_ && app.preparedMediaPath_ == cached &&
+                            app.statusText_.find(L"Copied GIF") == 0 && IsClipboardFormatAvailable(CF_HDROP);
+        success = success && copyOk;
+        SendMessageW(app.hwnd_, WM_COMMAND, MainWindow::Target20, 0);
+        app.copy_media();
+        const bool copyStarted = app.saving_ && app.saveProgressLabel_ == L"Copying GIF";
+        success = pump() && copyStarted && app.saveResultSuccess_ && app.saveResultCopyOperation_ &&
+                  app.saveAttempt_ > 0 && app.saveAttemptCount_ <= 12 &&
+                  app.statusText_.find(L"Copied GIF") == 0 && success;
+        std::cout << (copyOk && success ? "Save then Copy reuses the GIF; uncached Copy completes without restarting.\n"
+                                       : "GIF Save/Copy completion check FAILED.\n");
+        app.settings_.audioCalibrationDevice = "fixture-device";
+        app.settings_.audioLevelGain = 18;
+        app.toggle_preview_playback();
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        SendMessageW(app.hwnd_, WM_COMMAND, MainWindow::ResetAudioLevel, 0);
+        success = success && app.settings_.audioLevelGain == 1 && app.settings_.audioCalibrationDevice.empty() &&
+                  app.preparedMediaPath_.empty() && app.active_frames().size() == frames &&
+                  !app.previewPlaying_ && app.previewPausedTicks_ > 0;
         app.start_export(directory / L"canceled-window-export.gif", false);
         SendMessageW(app.hwnd_, WM_COMMAND, MainWindow::SaveButton, 0);
         success = pump() && app.cancelExport_ && app.active_frames().size() == frames && success;
+        const bool dropOk = videoDrop.empty() || video_drop_test(app, videoDrop, directory);
+        if (!videoDrop.empty()) std::cout << (dropOk ? "Video drop check passed.\n" : "Video drop check FAILED.\n");
         DestroyWindow(app.hwnd_);
-        return success && chromeOk;
+        return success && chromeOk && limitOk && limitExportOk && pauseOk && dropOk;
     }
 };
 }
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 2) return 2;
+    if (argc != 2 && argc != 3) return 2;
     const std::filesystem::path root = argv[1];
     std::filesystem::create_directories(root);
     if (_wputenv_s(L"APPDATA", root.c_str()) || _wputenv_s(L"LOCALAPPDATA", root.c_str())) return 2;
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS | ICC_UPDOWN_CLASS};
     InitCommonControlsEx(&controls);
-    const bool ok = gifler::app::MainWindowTestAccess::run(root);
+    const bool ok = gifler::app::MainWindowTestAccess::run(root, argc == 3 ? std::filesystem::path(argv[2]) : std::filesystem::path{});
     std::cout << (ok ? "App export and cancel smoke passed.\n" : "App smoke failed.\n");
     return ok ? 0 : 1;
 }

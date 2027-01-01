@@ -1,4 +1,5 @@
 #include "gifler_export/GifExportPlanner.h"
+#include "gifler_core/Settings.h"
 
 #include "gifler_win32/Win32Util.h"
 
@@ -27,7 +28,7 @@ std::vector<int> fps_ladder(int requested, int minimum) {
 }
 
 std::vector<int> width_ladder(int sourceWidth, int minimumWidth, bool aggressive) {
-    minimumWidth = aggressive ? std::max(160, minimumWidth / 2) : minimumWidth;
+    minimumWidth = std::clamp(aggressive ? std::max(160, minimumWidth / 2) : minimumWidth, 1, sourceWidth);
     std::vector<int> values{sourceWidth,
                             static_cast<int>(std::round(sourceWidth * 0.85)),
                             static_cast<int>(std::round(sourceWidth * 0.75)),
@@ -40,7 +41,7 @@ std::vector<int> width_ladder(int sourceWidth, int minimumWidth, bool aggressive
 }
 
 std::vector<int> color_ladder(int maxColors, bool allowVeryLow) {
-    const int floor = allowVeryLow ? 16 : 32;
+    const int floor = std::min(maxColors, allowVeryLow ? 16 : 32);
     std::vector<int> values{maxColors, 256, 192, 160, 128, 96, 64, 48, 32, floor};
     values.erase(std::remove_if(values.begin(), values.end(), [&](int colors) { return colors > maxColors || colors < floor; }),
                  values.end());
@@ -57,9 +58,8 @@ GifPlan plan_gif_attempts(const GifExportRequest& request, const TargetSizeOptio
     GifPlan plan{};
     plan.target = target;
 
-    const int sourceWidth = std::max(1, request.sourceWidth);
-    const int minimumWidth = target.allowAggressiveDownscale ? std::max(160, target.minimumWidth / 2) : target.minimumWidth;
-    const auto widths = width_ladder(sourceWidth, std::min(sourceWidth, std::max(1, minimumWidth)), target.allowAggressiveDownscale);
+    const int sourceWidth = core::output_pixels(request.sourceWidth, request.outputPercent);
+    const auto widths = width_ladder(sourceWidth, target.minimumWidth, target.allowAggressiveDownscale);
     const auto fpsValues = fps_ladder(std::max(1, request.requestedFps), std::max(1, target.minimumFps));
     const auto colors = color_ladder(std::clamp(request.maxColors, 2, 256), target.allowVeryLowColorGif);
 
@@ -72,29 +72,32 @@ GifPlan plan_gif_attempts(const GifExportRequest& request, const TargetSizeOptio
         return plan;
     }
 
-    if (hasGifski && request.mode != GifExportMode::SmallestGif && request.mode != GifExportMode::CompatibilityGif) {
-        const auto qualities = unique_descending({request.quality, 95, 90, 85, 80, 72, 65, 58, 50});
-        for (int width : widths) {
-            for (int fps : fpsValues) {
-                for (int quality : qualities) {
-                    if (quality <= 0 || quality > 100) {
-                        continue;
-                    }
-                    plan.attempts.push_back(GifCandidate{GifEngine::Gifski, width, fps, quality, 256, hasGifsicle,
-                                                         L"gifski first for high-quality Auto GIF"});
-                }
-            }
+    const bool useGifski = hasGifski && request.mode != GifExportMode::SmallestGif &&
+                           request.mode != GifExportMode::CompatibilityGif;
+    const std::size_t levels = target.enabled && target.internalSafetyTargetMb > 0 ? 6 : 1;
+    const auto atLevel = [levels](const std::vector<int>& values, std::size_t level) {
+        return values[levels == 1 ? 0 : (values.size() - 1) * level / (levels - 1)];
+    };
+    const auto append = [&](GifCandidate candidate) {
+        const auto duplicate = std::any_of(plan.attempts.begin(), plan.attempts.end(), [&](const auto& previous) {
+            return previous.engine == candidate.engine && previous.width == candidate.width &&
+                   previous.fps == candidate.fps && previous.quality == candidate.quality && previous.colors == candidate.colors;
+        });
+        if (!duplicate) plan.attempts.push_back(std::move(candidate));
+    };
+    // Reach every safety floor within twelve attempts; interleave engines so fallback cannot starve.
+    for (std::size_t level = 0; level < levels; ++level) {
+        const int width = atLevel(widths, level);
+        const int fps = atLevel(fpsValues, level);
+        if (useGifski) {
+            const int quality = std::max(1, std::clamp(request.quality, 1, 100) -
+                                           static_cast<int>(level) * 8);
+            append(GifCandidate{GifEngine::Gifski, width, fps, quality, 256, hasGifsicle,
+                                L"Bounded GIF size search"});
         }
-    }
-
-    if (hasFfmpeg) {
-        for (int width : widths) {
-            for (int fps : fpsValues) {
-                for (int colorCount : colors) {
-                    plan.attempts.push_back(GifCandidate{GifEngine::FfmpegPalette, width, fps, 0, colorCount, hasGifsicle,
-                                                         L"FFmpeg palette fallback/compatibility path"});
-                }
-            }
+        if (hasFfmpeg) {
+            append(GifCandidate{GifEngine::FfmpegPalette, width, fps, 0, atLevel(colors, level), hasGifsicle,
+                                L"Bounded GIF size search"});
         }
     }
 

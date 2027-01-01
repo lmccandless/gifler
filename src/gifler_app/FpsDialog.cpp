@@ -7,7 +7,7 @@ namespace gifler::app {
 namespace {
 constexpr int InputId = 1701;
 constexpr int ErrorId = 1702;
-struct DialogState { int value; HFONT font = nullptr; };
+struct DialogState { int value; int minimum; int maximum; const wchar_t* label; HFONT font = nullptr; };
 
 INT_PTR CALLBACK dialog_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     auto* state = reinterpret_cast<DialogState*>(GetWindowLongPtrW(hwnd, DWLP_USER));
@@ -33,12 +33,12 @@ INT_PTR CALLBACK dialog_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(state->font), TRUE);
             return control;
         };
-        child(L"STATIC", L"Frames per second (1-240)", 0, -1, 18, 16, 264, 22);
+        child(L"STATIC", state->label, 0, -1, 18, 16, 264, 22);
         HWND input = child(L"EDIT", std::to_wstring(state->value).c_str(), WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL, InputId, 18, 44, 264, 28);
         SendMessageW(input, EM_SETLIMITTEXT, 3, 0);
         HWND spin = child(UPDOWN_CLASSW, L"", UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_SETBUDDYINT, 1703, 0, 0, 0, 0);
         SendMessageW(spin, UDM_SETBUDDY, reinterpret_cast<WPARAM>(input), 0);
-        SendMessageW(spin, UDM_SETRANGE32, 1, 240);
+        SendMessageW(spin, UDM_SETRANGE32, state->minimum, state->maximum);
         SendMessageW(spin, UDM_SETPOS32, 0, state->value);
         child(L"STATIC", L"", 0, ErrorId, 18, 80, 264, 22);
         child(L"BUTTON", L"Cancel", WS_TABSTOP | BS_PUSHBUTTON, IDCANCEL, 110, 116, 80, 28);
@@ -52,16 +52,16 @@ INT_PTR CALLBACK dialog_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         wchar_t text[16]{};
         const int length = GetDlgItemTextW(hwnd, InputId, text, 16);
         bool valid = length > 0 && length <= 3;
-        UINT fps = 0;
+        int value = 0;
         for (int i = 0; i < length && valid; ++i) {
             valid = text[i] >= L'0' && text[i] <= L'9';
-            if (valid) fps = fps * 10 + static_cast<UINT>(text[i] - L'0');
+            if (valid) value = value * 10 + (text[i] - L'0');
         }
-        if (!valid || fps < 1 || fps > 240) {
-            SetDlgItemTextW(hwnd, ErrorId, L"Enter a whole number from 1 to 240.");
+        if (!valid || value < state->minimum || value > state->maximum) {
+            SetDlgItemTextW(hwnd, ErrorId, L"Enter a whole number in range.");
             SetFocus(GetDlgItem(hwnd, InputId));
         } else {
-            state->value = static_cast<int>(fps);
+            state->value = value;
             EndDialog(hwnd, IDOK);
         }
         return TRUE;
@@ -74,20 +74,28 @@ INT_PTR CALLBACK dialog_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
 }
 }
 
-std::optional<int> prompt_custom_fps(HWND owner, int current) {
+static std::optional<int> prompt_number(HWND owner, const wchar_t* title, DialogState state) {
     struct Template {
         DLGTEMPLATE dialog{};
         WORD menu = 0;
         WORD windowClass = 0;
-        wchar_t title[18] = L"Custom frame rate";
+        wchar_t title[32]{};
     } layout;
     layout.dialog.style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME;
     layout.dialog.cx = 200;
     layout.dialog.cy = 110;
-    DialogState state{current};
+    wcscpy_s(layout.title, title);
     const auto result = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &layout.dialog, owner, dialog_proc,
                                                reinterpret_cast<LPARAM>(&state));
     if (state.font) DeleteObject(state.font);
     return result == IDOK ? std::make_optional(state.value) : std::nullopt;
+}
+
+std::optional<int> prompt_custom_fps(HWND owner, int current) {
+    return prompt_number(owner, L"Custom frame rate", {current, 1, 240, L"Frames per second (1-240)"});
+}
+
+std::optional<int> prompt_output_percent(HWND owner, int current) {
+    return prompt_number(owner, L"Output size", {current, 10, 200, L"Scale in percent (10-200)"});
 }
 }

@@ -18,7 +18,7 @@ jobs:
         run: ./scripts/build-release.ps1
       - name: Test
         shell: pwsh
-        run: ./scripts/run-tests.ps1
+        run: ./scripts/run-tests.ps1 -Configuration Release
       - name: Prepare standalone executable
         shell: pwsh
         run: |

@@ -1,6 +1,8 @@
 #include "gifler_capture_dxgi/DxgiCaptureProvider.h"
+#include "gifler_capture_dxgi/DesktopFramePolicy.h"
 
 #include "gifler_core/Geometry.h"
+#include "gifler_win32/CursorRenderer.h"
 #include "gifler_win32/Win32Util.h"
 
 #include <d3d11.h>
@@ -161,44 +163,7 @@ bool overlay_cursor(gifler::core::PixelRect desktopRect, gifler::core::BgraFrame
         return true;
     }
 
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = frame.width;
-    info.bmiHeader.biHeight = -frame.height;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-
-    void* dibBits = nullptr;
-    HBITMAP bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &dibBits, nullptr, 0);
-    if (bitmap == nullptr || dibBits == nullptr) {
-        if (bitmap != nullptr) {
-            DeleteObject(bitmap);
-        }
-        if (error != nullptr) {
-            *error = L"CreateDIBSection for cursor overlay failed: " + gifler::win32::hresult_message(HRESULT_FROM_WIN32(GetLastError()));
-        }
-        return false;
-    }
-
-    HDC dc = CreateCompatibleDC(nullptr);
-    if (dc == nullptr) {
-        DeleteObject(bitmap);
-        if (error != nullptr) {
-            *error = L"CreateCompatibleDC for cursor overlay failed: " + gifler::win32::hresult_message(HRESULT_FROM_WIN32(GetLastError()));
-        }
-        return false;
-    }
-
-    std::memcpy(dibBits, frame.pixels.data(), frame.pixels.size());
-    HGDIOBJ previous = SelectObject(dc, bitmap);
-    DrawIconEx(dc, cursorLeft, cursorTop, cursorInfo.hCursor, cursorSize.width, cursorSize.height, 0, nullptr, DI_NORMAL);
-    SelectObject(dc, previous);
-    DeleteDC(dc);
-
-    std::memcpy(frame.pixels.data(), dibBits, frame.pixels.size());
-    DeleteObject(bitmap);
-    return true;
+    return gifler::win32::draw_cursor_opaque(frame, cursorInfo.hCursor, {cursorLeft, cursorTop}, cursorSize, error);
 }
 
 } // namespace
@@ -311,6 +276,8 @@ struct DxgiCaptureProvider::Impl {
             return false;
         }
 
+        const auto waitUntil = GetTickCount64() + 100;
+        for (;;) {
         DXGI_OUTDUPL_FRAME_INFO frameInfo{};
         ComPtr<IDXGIResource> desktopResource;
         HRESULT hr = duplication->AcquireNextFrame(cachedFrame.empty() ? 100 : 0, &frameInfo, &desktopResource);
@@ -343,6 +310,19 @@ struct DxgiCaptureProvider::Impl {
                 }
             }
         } releaseFrame{duplication.Get()};
+
+        // A successful acquire can contain only a pointer update, not desktop pixels.
+        const auto action = desktop_frame_action(frameInfo.LastPresentTime.QuadPart,
+                                                  cachedRect == rect && !cachedFrame.empty());
+        if (action == DesktopFrameAction::ReuseCached) {
+            output = cachedFrame;
+            return true;
+        }
+        if (action == DesktopFrameAction::WaitForDesktop) {
+            if (GetTickCount64() < waitUntil) continue;
+            if (error) *error = L"Waiting for the first complete desktop image.";
+            return false;
+        }
 
         ComPtr<ID3D11Texture2D> desktopTexture;
         hr = desktopResource.As(&desktopTexture);
@@ -410,6 +390,7 @@ struct DxgiCaptureProvider::Impl {
         cachedRect = rect;
         cachedFrame = output;
         return true;
+        }
     }
 };
 
@@ -626,6 +607,7 @@ bool DxgiCaptureProvider::capture_one_frame(gifler::core::PixelRect desktopRect,
     output.durationTicks = 0;
     output.changedBounds = gifler::core::PixelRect{0, 0, output.width, output.height};
 
+    gifler::core::force_opaque_alpha(output);
     if (captureCursor && !overlay_cursor(desktopRect, output, error)) {
         return false;
     }
@@ -644,6 +626,7 @@ bool DxgiCaptureProvider::capture_composed_frame(gifler::core::PixelRect desktop
     if (!impl_->capture(desktopRect, output, error)) {
         return false;
     }
+    gifler::core::force_opaque_alpha(output);
     return !captureCursor || overlay_cursor(desktopRect, output, error);
 }
 

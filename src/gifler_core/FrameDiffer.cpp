@@ -17,8 +17,10 @@ FrameDiffResult diff_bgra_frames(const BgraFrame& previous, const BgraFrame& cur
     int maxX = -1;
     int maxY = -1;
 
-    const auto* prev = reinterpret_cast<const unsigned char*>(previous.pixels.data());
-    const auto* cur = reinterpret_cast<const unsigned char*>(current.pixels.data());
+    const FramePixelView previousPixels(previous);
+    const FramePixelView currentPixels(current);
+    const auto* prev = reinterpret_cast<const unsigned char*>(previousPixels.data());
+    const auto* cur = reinterpret_cast<const unsigned char*>(currentPixels.data());
 
     for (int y = 0; y < current.height; ++y) {
         const unsigned char* prevRow = prev + static_cast<std::size_t>(y) * static_cast<std::size_t>(previous.stride);

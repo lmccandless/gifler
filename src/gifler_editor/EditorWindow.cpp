@@ -98,9 +98,15 @@ private:
         case WM_PAINT:
             paint();
             return 0;
-        case WM_DESTROY:
-            delete this;
+        case WM_PRINTCLIENT:
+            paint_content(reinterpret_cast<HDC>(wParam));
             return 0;
+        case WM_NCDESTROY: {
+            const HWND window = hwnd_;
+            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+            delete this;
+            return DefWindowProcW(window, message, wParam, lParam);
+        }
         default:
             return DefWindowProcW(hwnd_, message, wParam, lParam);
         }
@@ -145,7 +151,7 @@ private:
     void update_scrollbar(RECT client) {
         const int timelineTop = timeline_top(client);
         const int availableRows = std::max(1, (static_cast<int>(client.bottom) - timelineTop - 10) / rowHeight_);
-        const int rows = static_cast<int>((frames_.size() + columns_ - 1) / columns_);
+        const int rows = static_cast<int>((model_.included_indices().size() + columns_ - 1) / columns_);
         maxScrollRow_ = std::max(0, rows - availableRows);
         scrollRow_ = std::clamp(scrollRow_, 0, maxScrollRow_);
 
@@ -186,6 +192,14 @@ private:
         default:
             break;
         }
+        const auto included = model_.included_indices();
+        if (!included.empty() && !model_.included(selectedIndex_)) {
+            const auto next = std::lower_bound(included.begin(), included.end(), selectedIndex_);
+            selectedIndex_ = next == included.end() ? included.back() : *next;
+        }
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        update_scrollbar(client);
         InvalidateRect(hwnd_, nullptr, TRUE);
     }
 
@@ -248,8 +262,9 @@ private:
             return;
         }
         const std::size_t index = static_cast<std::size_t>((scrollRow_ + row) * columns_ + column);
-        if (index < frames_.size()) {
-            selectedIndex_ = index;
+        const auto included = model_.included_indices();
+        if (index < included.size()) {
+            selectedIndex_ = included[index];
             InvalidateRect(hwnd_, nullptr, TRUE);
         }
     }
@@ -257,6 +272,12 @@ private:
     void paint() {
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(hwnd_, &ps);
+        paint_content(dc);
+        EndPaint(hwnd_, &ps);
+    }
+
+    void paint_content(HDC dc) {
+        const int saved = SaveDC(dc);
         RECT client{};
         GetClientRect(hwnd_, &client);
         FillRect(dc, &client, GetSysColorBrush(COLOR_WINDOW));
@@ -267,23 +288,21 @@ private:
         paint_preview(dc, client);
         paint_timeline(dc, client);
 
-        EndPaint(hwnd_, &ps);
+        RestoreDC(dc, saved);
     }
 
     void paint_summary(HDC dc, RECT client) {
         const auto included = model_.included_indices();
-        RECT text{480, 8, client.right - 10, 38};
-        const std::wstring summary = std::format(L"Selected {} | trim {}-{} | output {} / {} frames", selectedIndex_ + 1,
-                                                 model_.trim_start() + 1, model_.trim_end() + 1, included.size(),
-                                                 frames_.size());
-        DrawTextW(dc, summary.c_str(), static_cast<int>(summary.size()), &text, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+        RECT text{544, 8, client.right - 10, 38};
+        const std::wstring summary = std::format(L"{} / {} frames", included.size(), frames_.size());
+        DrawTextW(dc, summary.c_str(), static_cast<int>(summary.size()), &text, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
     }
 
     void paint_preview(HDC dc, RECT client) {
         RECT preview{10, 48, client.right - 10, 260};
         FillRect(dc, &preview, GetSysColorBrush(COLOR_BTNFACE));
         FrameRect(dc, &preview, GetSysColorBrush(COLOR_WINDOWFRAME));
-        if (frames_.empty()) {
+        if (frames_.empty() || !model_.included(selectedIndex_)) {
             return;
         }
         draw_frame(dc, frames_[selectedIndex_], preview);
@@ -297,7 +316,8 @@ private:
         const int availableRows = std::max(1, (static_cast<int>(client.bottom) - top - 10) / rowHeight_);
         const std::size_t first = static_cast<std::size_t>(scrollRow_ * columns_);
         const std::size_t visible = static_cast<std::size_t>(availableRows * columns_);
-        const std::size_t last = std::min(frames_.size(), first + visible);
+        const auto included = model_.included_indices();
+        const std::size_t last = std::min(included.size(), first + visible);
 
         for (std::size_t index = first; index < last; ++index) {
             const int local = static_cast<int>(index - first);
@@ -305,11 +325,11 @@ private:
             const int col = local % columns_;
             RECT cell{10 + col * cellWidth_, top + row * rowHeight_, 10 + col * cellWidth_ + cellWidth_ - 8,
                       top + row * rowHeight_ + rowHeight_ - 8};
-            paint_cell(dc, cell, index);
+            paint_cell(dc, cell, included[index], index);
         }
     }
 
-    void paint_cell(HDC dc, RECT cell, std::size_t index) {
+    void paint_cell(HDC dc, RECT cell, std::size_t index, std::size_t position) {
         HBRUSH fill = GetSysColorBrush(model_.included(index) ? COLOR_WINDOW : COLOR_BTNFACE);
         FillRect(dc, &cell, fill);
         FrameRect(dc, &cell, GetSysColorBrush(index == selectedIndex_ ? COLOR_HIGHLIGHT : COLOR_WINDOWFRAME));
@@ -320,7 +340,7 @@ private:
         draw_frame(dc, frames_[index], thumb);
 
         RECT label{cell.left + 4, cell.bottom - 18, cell.right - 4, cell.bottom - 2};
-        const std::wstring text = model_.deleted(index) ? std::format(L"{} del", index + 1) : std::to_wstring(index + 1);
+        const std::wstring text = std::to_wstring(position + 1);
         DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &label, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
     }
 
@@ -350,8 +370,14 @@ private:
         info.bmiHeader.biCompression = BI_RGB;
 
         SetStretchBltMode(dc, HALFTONE);
-        StretchDIBits(dc, drawX, drawY, drawW, drawH, 0, 0, frame.width, frame.height, frame.pixels.data(), &info,
-                      DIB_RGB_COLORS, SRCCOPY);
+        try {
+            const gifler::core::FramePixelView pixels(frame);
+            StretchDIBits(dc, drawX, drawY, drawW, drawH, 0, 0, frame.width, frame.height, pixels.data(), &info,
+                          DIB_RGB_COLORS, SRCCOPY);
+        } catch (...) {
+            SetBkMode(dc, TRANSPARENT);
+            DrawTextW(dc, L"Frame unavailable", -1, &dest, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
     }
 
     int timeline_top(RECT) const { return 280; }

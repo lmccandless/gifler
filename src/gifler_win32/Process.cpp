@@ -19,10 +19,11 @@ ProcessResult run_process_wait(const std::filesystem::path& exe, const std::vect
     return run_process_with_input(exe, args, [](HANDLE) { return true; }, workingDirectory, canceled);
 }
 
-ProcessResult run_process_with_input(const std::filesystem::path& exe,
-                                     const std::vector<std::wstring>& args,
-                                     const std::function<bool(HANDLE)>& writeInput,
-                                     const std::filesystem::path& workingDirectory, const std::function<bool()>& canceled) {
+namespace {
+ProcessResult run_process(const std::filesystem::path& exe, const std::vector<std::wstring>& args,
+                          const std::function<bool(HANDLE)>& writeInput,
+                          const std::function<void(std::string_view)>& readOutput,
+                          const std::filesystem::path& workingDirectory, const std::function<bool()>& canceled) {
     ProcessResult result{};
     if (canceled && canceled()) {
         result.exitCode = ERROR_CANCELLED;
@@ -49,6 +50,21 @@ ProcessResult run_process_with_input(const std::filesystem::path& exe,
         result.errorMessage = last_error_message();
         return result;
     }
+    unique_handle outputRead;
+    unique_handle outputWrite;
+    if (readOutput) {
+        HANDLE read = nullptr, write = nullptr;
+        if (!CreatePipe(&read, &write, &security, 64 * 1024)) {
+            result.errorMessage = last_error_message();
+            return result;
+        }
+        outputRead.reset(read);
+        outputWrite.reset(write);
+        if (!SetHandleInformation(outputRead.get(), HANDLE_FLAG_INHERIT, 0)) {
+            result.errorMessage = last_error_message();
+            return result;
+        }
+    }
 
     wchar_t tempDir[MAX_PATH]{}, logPath[MAX_PATH]{};
     if (!GetTempPathW(MAX_PATH, tempDir) || !GetTempFileNameW(tempDir, L"gfl", 0, logPath)) {
@@ -69,7 +85,7 @@ ProcessResult run_process_with_input(const std::filesystem::path& exe,
     startup.cb = sizeof(startup);
     startup.dwFlags = STARTF_USESTDHANDLES;
     startup.hStdInput = inputRead.get();
-    startup.hStdOutput = nullOutput.get();
+    startup.hStdOutput = outputWrite ? outputWrite.get() : nullOutput.get();
     startup.hStdError = errorLog.get();
     PROCESS_INFORMATION process{};
 
@@ -85,6 +101,7 @@ ProcessResult run_process_with_input(const std::filesystem::path& exe,
     unique_handle processHandle(process.hProcess);
     unique_handle threadHandle(process.hThread);
     inputRead.reset();
+    outputWrite.reset();
 
     std::jthread cancellation;
     if (canceled) {
@@ -105,16 +122,24 @@ ProcessResult run_process_with_input(const std::filesystem::path& exe,
         }
     }
 
-    bool wroteInput = false;
+    bool wroteInput = true;
     try {
-        wroteInput = writeInput(inputWrite.get());
-    } catch (...) {
-        // Always deliver EOF and reap the child, even if a frame allocation fails.
+        if (writeInput) wroteInput = writeInput(inputWrite.get());
         inputWrite.reset();
+        if (readOutput) {
+            char buffer[64 * 1024];
+            DWORD count = 0;
+            while (ReadFile(outputRead.get(), buffer, sizeof(buffer), &count, nullptr) && count > 0) {
+                readOutput(std::string_view(buffer, count));
+            }
+        }
+    } catch (...) {
+        // Close both directions before reaping so the child cannot block on a pipe.
+        inputWrite.reset();
+        outputRead.reset();
         WaitForSingleObject(processHandle.get(), INFINITE);
         throw;
     }
-    inputWrite.reset();
     WaitForSingleObject(processHandle.get(), INFINITE);
     DWORD exitCode = 0;
     if (GetExitCodeProcess(processHandle.get(), &exitCode)) {
@@ -136,6 +161,19 @@ ProcessResult run_process_with_input(const std::filesystem::path& exe,
         }
     }
     return result;
+}
+} // namespace
+
+ProcessResult run_process_with_input(const std::filesystem::path& exe, const std::vector<std::wstring>& args,
+                                     const std::function<bool(HANDLE)>& writeInput,
+                                     const std::filesystem::path& workingDirectory, const std::function<bool()>& canceled) {
+    return run_process(exe, args, writeInput, {}, workingDirectory, canceled);
+}
+
+ProcessResult run_process_with_output(const std::filesystem::path& exe, const std::vector<std::wstring>& args,
+                                      const std::function<void(std::string_view)>& readOutput,
+                                      const std::function<bool()>& canceled) {
+    return run_process(exe, args, {}, readOutput, {}, canceled);
 }
 
 } // namespace gifler::win32

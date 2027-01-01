@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(GiflerNative
-    VERSION 0.2.0
+    VERSION 0.3.0
     DESCRIPTION "Compact native Windows screen recorder"
     LANGUAGES CXX
 )
@@ -48,17 +48,21 @@ target_include_directories(gifler_core PUBLIC src)
 target_compile_features(gifler_core PUBLIC cxx_std_20)
 
 add_library(gifler_win32 STATIC
+    src/gifler_win32/AudioPreviewPlayer.cpp
     src/gifler_win32/Clipboard.cpp
+    src/gifler_win32/CursorRenderer.cpp
     src/gifler_win32/Dpi.cpp
     src/gifler_win32/Process.cpp
+    src/gifler_win32/PlaybackVolumePopup.cpp
     src/gifler_win32/ResizeOverlay.cpp
+    src/gifler_win32/Screenshot.cpp
     src/gifler_win32/WindowRegion.cpp
     src/gifler_win32/WicImageWriter.cpp
     src/gifler_win32/Win32Util.cpp
 )
 target_link_libraries(gifler_win32
     PUBLIC gifler_core
-    PRIVATE user32 gdi32 shell32 shlwapi ole32 windowscodecs
+    PRIVATE user32 gdi32 shell32 shlwapi ole32 uuid windowscodecs dwmapi comctl32
 )
 
 add_library(gifler_capture_dxgi STATIC
@@ -70,10 +74,13 @@ target_link_libraries(gifler_capture_dxgi
 )
 
 add_library(gifler_record STATIC
+    src/gifler_record/AudioLevelCalibration.cpp
+    src/gifler_record/DiskFrameSpool.cpp
     src/gifler_record/LoopbackAudio.cpp
     src/gifler_record/RecorderSession.cpp
+    src/gifler_record/VideoFileImporter.cpp
 )
-target_link_libraries(gifler_record PUBLIC gifler_core gifler_capture_dxgi PRIVATE ole32 uuid)
+target_link_libraries(gifler_record PUBLIC gifler_core gifler_capture_dxgi PRIVATE ole32 uuid cabinet)
 
 add_library(gifler_export STATIC
     src/gifler_export/AudioWave.cpp
@@ -137,12 +144,12 @@ if (GIFLER_BUILD_TESTS)
     add_executable(gifler_tests
         tests/main.cpp
     )
-    target_link_libraries(gifler_tests PRIVATE gifler_core gifler_export gifler_record)
+    target_link_libraries(gifler_tests PRIVATE gifler_core gifler_export gifler_record psapi)
     add_test(NAME gifler_tests COMMAND gifler_tests)
     add_executable(gifler_export_smoke tests/export_smoke.cpp)
     add_executable(gifler_audio_packet_probe tests/audio_packet_probe.cpp)
     target_link_libraries(gifler_audio_packet_probe PRIVATE gifler_record ole32 uuid)
-    target_link_libraries(gifler_export_smoke PRIVATE gifler_export)
+    target_link_libraries(gifler_export_smoke PRIVATE gifler_export gifler_record)
     add_executable(gifler_app_smoke tests/app_smoke.cpp src/gifler_app/MainWindow.cpp
         src/gifler_app/MainWindowChrome.cpp src/gifler_app/FpsDialog.cpp)
     target_link_libraries(gifler_app_smoke PRIVATE gifler_core gifler_win32 gifler_capture_dxgi

@@ -26,11 +26,15 @@ LRESULT CALLBACK button_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, UINT
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
             TrackMouseEvent(&track);
             InvalidateRect(hwnd, nullptr, FALSE);
+            SendMessageW(GetParent(hwnd), HoverChangedMessage, static_cast<WPARAM>(GetDlgCtrlID(hwnd)), TRUE);
         }
     } else if (message == WM_MOUSELEAVE) {
         RemovePropW(hwnd, L"Gifler.Hot");
         InvalidateRect(hwnd, nullptr, FALSE);
+        SendMessageW(GetParent(hwnd), HoverChangedMessage, static_cast<WPARAM>(GetDlgCtrlID(hwnd)), FALSE);
     } else if (message == WM_NCDESTROY) {
+        if (GetPropW(hwnd, L"Gifler.Hot"))
+            SendMessageW(GetParent(hwnd), HoverChangedMessage, static_cast<WPARAM>(GetDlgCtrlID(hwnd)), FALSE);
         RemovePropW(hwnd, L"Gifler.Hot");
         RemoveWindowSubclass(hwnd, button_proc, 1);
     }
@@ -57,12 +61,15 @@ void MainWindow::refresh_fonts() {
 void MainWindow::create_chrome() {
     refresh_fonts();
     struct Button { int id; const wchar_t* name; };
-    for (const auto& button : {Button{RecButton, L"Record"}, {FpsButton, L"Frame rate"},
+    for (const auto& button : {Button{RecButton, L"Record"}, {PauseRecordingButton, L"Pause recording"}, {FpsButton, L"Frame rate"},
             {FormatButton, L"Export format and size target"}, {PlayButton, L"Play preview"},
             {CopyGifButton, L"Copy recording"}, {SaveButton, L"Save recording"}, {MoreButton, L"More options"},
-            {CloseButton, L"Close"}}) {
+            {CursorButton, L"Record mouse"}, {AudioButton, L"Record system audio"},
+            {VolumeButton, L"Playback volume"},
+            {CloseButton, L"Close"}, {ScreenshotNotice, L"Screenshot captured"}}) {
+        const DWORD visibility = button.id == ScreenshotNotice ? 0 : WS_VISIBLE;
         HWND child = CreateWindowExW(0, L"BUTTON", button.name,
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 1, 1,
+            WS_CHILD | visibility | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 1, 1,
             hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(button.id)), instance_, nullptr);
         SetWindowSubclass(child, button_proc, 1, 0);
     }
@@ -91,7 +98,7 @@ int MainWindow::dropdown_width(int control) const {
 
 void MainWindow::layout_chrome(int width, int) {
     compactFps_ = false;
-    const int fixedWidth = scaled(44) + 5 * scaled(20) + 6 * scaled(3) + scaled(28);
+    const int fixedWidth = scaled(44) + 7 * scaled(20) + 8 * scaled(3) + scaled(28);
     int fpsWidth = dropdown_width(FpsButton);
     const int formatWidth = dropdown_width(FormatButton);
     if (fixedWidth + fpsWidth + formatWidth > width) {
@@ -99,8 +106,9 @@ void MainWindow::layout_chrome(int width, int) {
         fpsWidth = dropdown_width(FpsButton);
     }
     const bool overflow = fixedWidth + fpsWidth + formatWidth > width;
-    const bool tiny = width < scaled(192);
-    HDWP positions = BeginDeferWindowPos(8);
+    const bool tiny = width < scaled(44) + 6 * (scaled(20) + scaled(3)) + scaled(25);
+    const bool showToggles = !overflow && fixedWidth + fpsWidth + formatWidth + 2 * scaled(23) <= width;
+    HDWP positions = BeginDeferWindowPos(13);
     const auto place = [&](HWND child, int x, int w, bool hidden) {
         const bool visible = (GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE) != 0;
         RECT old{};
@@ -114,11 +122,13 @@ void MainWindow::layout_chrome(int width, int) {
         else SetWindowPos(child, nullptr, x, scaled(5), w, scaled(22), flags);
     };
     int x = scaled(tiny ? 25 : 44);
-    for (const auto& [id, pixels] : {std::pair{RecButton, scaled(20)}, {FpsButton, fpsWidth},
+    for (const auto& [id, pixels] : {std::pair{RecButton, scaled(20)}, {PauseRecordingButton, scaled(20)}, {FpsButton, fpsWidth},
              {FormatButton, formatWidth}, {PlayButton, scaled(20)}, {CopyGifButton, scaled(20)},
-             {SaveButton, scaled(20)}, {MoreButton, scaled(20)}}) {
-        const bool hidden = (overflow && (id == FpsButton || id == FormatButton)) ||
-                            (tiny && (id == PlayButton || id == CopyGifButton));
+             {SaveButton, scaled(20)}, {VolumeButton, scaled(20)}, {CursorButton, scaled(20)}, {AudioButton, scaled(20)}, {MoreButton, scaled(20)}}) {
+        const bool hidden = (overflow && (id == FpsButton || id == FormatButton || id == VolumeButton)) ||
+                            (!showToggles && (id == CursorButton || id == AudioButton)) ||
+                            (tiny && (id == PlayButton || id == CopyGifButton ||
+                                (recording_ ? id == SaveButton : id == PauseRecordingButton)));
         HWND child = GetDlgItem(hwnd_, id);
         if (!child) continue;
         place(child, x, pixels, hidden);
@@ -126,6 +136,12 @@ void MainWindow::layout_chrome(int width, int) {
     }
     if (HWND close = GetDlgItem(hwnd_, CloseButton))
         place(close, width - scaled(25), scaled(20), false);
+    if (HWND notice = GetDlgItem(hwnd_, ScreenshotNotice)) {
+        const int available = width - scaled(33) - x;
+        screenshotNoticeCompact_ = available < scaled(135);
+        place(notice, screenshotNoticeCompact_ ? scaled(3) : x,
+              screenshotNoticeCompact_ ? scaled(21) : available, !screenshotNoticeVisible_);
+    }
     if (positions) EndDeferWindowPos(positions);
 }
 
@@ -136,8 +152,17 @@ void MainWindow::refresh_chrome() {
         SetWindowTextW(child, text);
     };
     label(RecButton, recording_ ? L"Stop recording" : L"Record");
-    label(SaveButton, saving_ ? L"Cancel export" : L"Save recording");
+    const auto recorderState = recorder_.state();
+    label(PauseRecordingButton, recorderState == gifler::record::RecorderState::Paused ? L"Resume recording" : L"Pause recording");
+    EnableWindow(GetDlgItem(hwnd_, PauseRecordingButton), !saving_ && recording_ &&
+        (recorderState == gifler::record::RecorderState::Recording || recorderState == gifler::record::RecorderState::Paused));
+    label(SaveButton, saving_ ? (importing_ ? L"Cancel import" : L"Cancel export") : L"Save recording");
     label(PlayButton, previewPlaying_ ? L"Pause preview" : L"Play preview");
+    label(CursorButton, captureCursor_ ? L"Record mouse: on" : L"Record mouse: off");
+    label(AudioButton, settings_.captureAudio ? L"Record system audio: on" : L"Record system audio: off");
+    EnableWindow(GetDlgItem(hwnd_, CursorButton), !saving_ && !recording_);
+    EnableWindow(GetDlgItem(hwnd_, AudioButton), !saving_ && !recording_);
+    EnableWindow(GetDlgItem(hwnd_, VolumeButton), !recording_);
     const auto fps = std::format(L"{} FPS", selectedFps_);
     SetWindowTextW(GetDlgItem(hwnd_, FpsButton), fps.c_str());
     const wchar_t* format = selectedExportFormat_ == 0 ? L"GIF" : selectedExportFormat_ == 1 ? (settings_.socialMp4 ? L"MP4 X" : L"MP4") : selectedExportFormat_ == 2 ? L"WebP" : L"WebM";
@@ -183,7 +208,8 @@ void MainWindow::paint_chrome(HDC dc, const RECT& client) {
     SetTextColor(dc, ink);
     SelectObject(dc, titleFont_);
     RECT title{scaled(5), scaled(4), scaled(client.right < scaled(192) ? 23 : 40), scaled(28)};
-    DrawTextW(dc, client.right < scaled(192) ? L"G" : L"Gifler", -1, &title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if (!screenshotNoticeVisible_ || !screenshotNoticeCompact_)
+        DrawTextW(dc, client.right < scaled(192) ? L"G" : L"Gifler", -1, &title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     RECT divider{scaled(3), scaled(31), client.right - scaled(3), scaled(32)};
     fill(dc, divider, highContrast_ ? line : RGB(13, 14, 15));
     RECT highlight{1, 1, client.right - 1, 2};
@@ -204,10 +230,30 @@ void MainWindow::paint_chrome(HDC dc, const RECT& client) {
             status += std::format(L"  |  {}:{}", ratio.width, ratio.height);
         }
     }
-    if (recording_) status = settings_.captureAudio ? L"Recording  |  System audio on" : L"Recording";
+    const bool paused = recorder_.state() == gifler::record::RecorderState::Paused;
+    if (recording_) status = paused ? L"Recording paused" : settings_.captureAudio ? L"Recording  |  System audio on" : L"Recording";
+    switch (hoveredControl_) {
+    case RecButton: status = recording_ ? L"Stop recording" : L"Start recording"; break;
+    case PauseRecordingButton: status = paused ? L"Resume recording" : L"Pause recording"; break;
+    case FpsButton: status = L"Choose capture frame rate"; break;
+    case FormatButton: status = L"Choose export format"; break;
+    case PlayButton: status = previewPlaying_ ? L"Pause preview" : L"Play preview"; break;
+    case CopyGifButton: status = L"Copy to clipboard"; break;
+    case SaveButton: status = saving_ ? (importing_ ? L"Cancel import" : L"Cancel export") : L"Save recording"; break;
+    case CursorButton: status = captureCursor_ ? L"Capture mouse: on" : L"Capture mouse: off"; break;
+    case AudioButton: status = settings_.captureAudio ? L"Capture system audio: on" : L"Capture system audio: off"; break;
+    case VolumeButton: status = std::format(L"Playback volume: {}%", settings_.playbackVolume); break;
+    case MoreButton: status = L"More options"; break;
+    case ScreenshotNotice: status = L"Show screenshot in Explorer"; break;
+    case CloseButton: status = L"Close Gifler"; break;
+    default: break;
+    }
     SetTextColor(dc, recording_ && !highContrast_ ? Accent : (highContrast_ ? ink : Muted));
-    if (statusRect.right - statusRect.left > scaled(90))
-        DrawTextW(dc, status.c_str(), -1, &statusRect, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if (statusRect.right - statusRect.left > scaled(90) && (!screenshotNoticeVisible_ || screenshotNoticeCompact_)) {
+        const UINT alignment = hoveredControl_ ? DT_LEFT : DT_RIGHT;
+        DrawTextW(dc, status.c_str(), -1, &statusRect,
+                  DT_SINGLELINE | DT_VCENTER | alignment | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
     RestoreDC(dc, saved);
 }
 
@@ -229,11 +275,22 @@ void MainWindow::draw_button(const DRAWITEMSTRUCT& source) {
     const bool pressed = (item.itemState & ODS_SELECTED) != 0;
     const bool hot = GetPropW(item.hwndItem, L"Gifler.Hot") != nullptr;
     const bool record = item.CtlID == RecButton;
+    const bool resumeRecording = item.CtlID == PauseRecordingButton &&
+                                 recorder_.state() == gifler::record::RecorderState::Paused;
+    const bool toggle = item.CtlID == CursorButton || item.CtlID == AudioButton;
+    const bool checked = (item.CtlID == CursorButton && captureCursor_) ||
+                         (item.CtlID == AudioButton && settings_.captureAudio);
     COLORREF background = highContrast_ ? GetSysColor(COLOR_BTNFACE) : RGB(38, 40, 41);
     COLORREF foreground = highContrast_ ? GetSysColor(COLOR_BTNTEXT) : Ink;
-    if (record && !highContrast_) foreground = Accent;
+    if ((record || resumeRecording) && !highContrast_) foreground = Accent;
     if (item.CtlID == FpsButton && !highContrast_) { background = RGB(22, 28, 24); foreground = RGB(192, 211, 179); }
     if (item.CtlID == FormatButton && !highContrast_) foreground = RGB(218, 201, 151);
+    if (toggle) {
+        background = highContrast_ ? GetSysColor(checked ? COLOR_HIGHLIGHT : COLOR_BTNFACE) :
+                     (checked ? RGB(35, 72, 61) : RGB(38, 40, 41));
+        foreground = highContrast_ ? GetSysColor(checked ? COLOR_HIGHLIGHTTEXT : COLOR_BTNTEXT) :
+                     (checked ? RGB(152, 229, 188) : Muted);
+    }
     if (!disabled && (hot || pressed)) {
         background = highContrast_ ? GetSysColor(COLOR_HIGHLIGHT) : (pressed ? RGB(18, 20, 21) : RGB(58, 61, 62));
         if (highContrast_) foreground = GetSysColor(COLOR_HIGHLIGHTTEXT);
@@ -260,10 +317,14 @@ void MainWindow::draw_button(const DRAWITEMSTRUCT& source) {
     const wchar_t* glyph = L"";
     switch (item.CtlID) {
     case RecButton: glyph = recording_ ? L"\uE71A" : L"\uE7C8"; break;
+    case PauseRecordingButton: glyph = L"\uE769"; break;
     case PlayButton: glyph = previewPlaying_ ? L"\uE769" : L"\uE768"; break;
     case CopyGifButton: glyph = L"\uE8C8"; break;
     case SaveButton: glyph = saving_ ? L"\uE711" : L"\uE74E"; break;
     case MoreButton: glyph = L"\uE712"; break;
+    case CursorButton: glyph = L"\uE962"; break;
+    case AudioButton: glyph = settings_.captureAudio ? L"\uE767" : L"\uE74F"; break;
+    case VolumeButton: glyph = settings_.playbackVolume ? L"\uE767" : L"\uE74F"; break;
     case CloseButton: glyph = L"\uE8BB"; break;
     default: break;
     }
@@ -275,6 +336,20 @@ void MainWindow::draw_button(const DRAWITEMSTRUCT& source) {
         SetDCBrushColor(item.hDC, foreground);
         if (recording_) Rectangle(item.hDC, x, y, x + size, y + size);
         else Ellipse(item.hDC, x, y, x + size, y + size);
+    } else if (resumeRecording) {
+        const int x = rect.left + (width - scaled(8)) / 2;
+        const int y = rect.top + (height - scaled(10)) / 2;
+        const POINT arrow[]{{x, y}, {x + scaled(8), y + scaled(5)}, {x, y + scaled(10)}};
+        SetDCPenColor(item.hDC, foreground);
+        SetDCBrushColor(item.hDC, foreground);
+        Polygon(item.hDC, arrow, 3);
+    } else if (item.CtlID == ScreenshotNotice) {
+        SelectObject(item.hDC, uiFont_);
+        if (!disabled && !highContrast_) SetTextColor(item.hDC, RGB(153, 213, 250));
+        wchar_t label[64]{};
+        GetWindowTextW(item.hwndItem, label, 64);
+        const wchar_t* text = screenshotNoticeCompact_ ? (disabled ? L"!" : L"PNG") : label;
+        DrawTextW(item.hDC, text, -1, &rect, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     } else if (item.CtlID == FpsButton || item.CtlID == FormatButton) {
         rect.left += scaled(4);
         const auto label = dropdown_label(item.CtlID);
@@ -289,6 +364,10 @@ void MainWindow::draw_button(const DRAWITEMSTRUCT& source) {
         DrawTextW(item.hDC, L"\uE70D", -1, &rect, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
     } else {
         DrawTextW(item.hDC, glyph, -1, &rect, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    }
+    if (checked) {
+        RECT marker{scaled(5), item.rcItem.bottom - scaled(3), item.rcItem.right - scaled(5), item.rcItem.bottom - scaled(2)};
+        fill(item.hDC, marker, foreground);
     }
     if (item.itemState & ODS_FOCUS) {
         rect = item.rcItem;

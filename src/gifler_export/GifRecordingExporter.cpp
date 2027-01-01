@@ -83,7 +83,7 @@ bool frames_are_streamable(const std::vector<gifler::core::BgraFrame>& frames) {
     }
     return std::all_of(frames.begin(), frames.end(), [](const auto& frame) {
         return !frame.empty() && frame.stride >= frame.width * 4 &&
-            frame.pixels.size() >= static_cast<std::size_t>(frame.stride) * frame.height;
+            frame.pixel_byte_size() >= static_cast<std::size_t>(frame.stride) * frame.height;
     });
 }
 
@@ -113,6 +113,7 @@ bool stream_frames(HANDLE output, const std::vector<gifler::core::BgraFrame>& fr
     std::vector<std::byte> normalized;
     for (std::size_t frameIndex = 0; frameIndex < frames.size(); ++frameIndex) {
         const auto& frame = frames[frameIndex];
+        const gifler::core::FramePixelView pixels(frame);
         const bool dimensionsMatch = frame.width == outputWidth && frame.height == outputHeight;
         if (!dimensionsMatch) {
             normalized.resize(outputRowBytes * static_cast<std::size_t>(outputHeight));
@@ -120,7 +121,7 @@ bool stream_frames(HANDLE output, const std::vector<gifler::core::BgraFrame>& fr
                 const int sourceY = std::min(frame.height - 1, y * frame.height / outputHeight);
                 for (int x = 0; x < outputWidth; ++x) {
                     const int sourceX = std::min(frame.width - 1, x * frame.width / outputWidth);
-                    const auto* source = frame.pixels.data() + static_cast<std::size_t>(sourceY) * frame.stride +
+                    const auto* source = pixels.data() + static_cast<std::size_t>(sourceY) * frame.stride +
                                          static_cast<std::size_t>(sourceX) * 4;
                     auto* destination = normalized.data() + static_cast<std::size_t>(y) * outputRowBytes +
                                         static_cast<std::size_t>(x) * 4;
@@ -136,12 +137,12 @@ bool stream_frames(HANDLE output, const std::vector<gifler::core::BgraFrame>& fr
                     return false;
                 }
             } else if (frame.stride == static_cast<int>(outputRowBytes)) {
-                if (!write_all(output, frame.pixels.data(), outputRowBytes * static_cast<std::size_t>(outputHeight))) {
+                if (!write_all(output, pixels.data(), outputRowBytes * static_cast<std::size_t>(outputHeight))) {
                     return false;
                 }
             } else {
                 for (int row = 0; row < outputHeight; ++row) {
-                    if (!write_all(output, frame.pixels.data() + static_cast<std::size_t>(row) * frame.stride,
+                    if (!write_all(output, pixels.data() + static_cast<std::size_t>(row) * frame.stride,
                                    outputRowBytes)) {
                         return false;
                     }
@@ -373,7 +374,7 @@ GifExportSummary export_gif_from_frames(const std::vector<gifler::core::BgraFram
         }
     };
     reportProgress(1);
-    auto ensureMaterialized = [&](int fps) {
+    auto ensureMaterialized = [&](int fps, const ExportProgressCallback& attemptProgress) {
         if (materializedFps == fps) {
             return true;
         }
@@ -387,7 +388,7 @@ GifExportSummary export_gif_from_frames(const std::vector<gifler::core::BgraFram
                 if (request.canceled && request.canceled()) { error = L"Export canceled."; return false; }
                 if (!gifler::win32::save_bgra_frame_as_png(frames[i], frame_path(framesDir, index++), &error)) return false;
             }
-            reportProgress(5 + static_cast<int>((i + 1) * 55 / frames.size()));
+            attemptProgress(5 + static_cast<int>((i + 1) * 55 / frames.size()));
         }
         materializedFps = fps;
         return true;
@@ -398,17 +399,20 @@ GifExportSummary export_gif_from_frames(const std::vector<gifler::core::BgraFram
         static_cast<std::uintmax_t>(std::max(0.0, target.internalSafetyTargetMb) * 1024.0 * 1024.0);
 
     std::set<GifEngine> failedEngines;
+    bool exceededTarget = false;
     std::size_t attempted = 0;
-    for (const auto& candidate : plan.attempts) {
+    for (std::size_t attemptIndex = 0; attemptIndex < plan.attempts.size(); ++attemptIndex) {
+        const auto& candidate = plan.attempts[attemptIndex];
         if (request.canceled && request.canceled()) { lastFailure = L"Export canceled."; break; }
         if (failedEngines.contains(candidate.engine)) continue;
-        if (++attempted > 12) {
-            lastFailure += L" Choose a larger size target or No limit.";
-            break;
-        }
-        // Show the current attempt's two-pass progress, including compression retries.
-        lastProgress = 0;
-        reportProgress(0);
+        ++attempted;
+        if (request.attemptStarted) request.attemptStarted(attempted, plan.attempts.size());
+        if (request.canceled && request.canceled()) { lastFailure = L"Export canceled."; break; }
+        const auto attemptProgress = [&](int value) {
+            reportProgress(std::min(99, static_cast<int>((attemptIndex * 100 +
+                std::clamp(value, 0, 100)) / plan.attempts.size())));
+        };
+        attemptProgress(0);
         const auto rawOutput = workDir / L"candidate.gif";
         const auto optimizedOutput = workDir / L"candidate_optimized.gif";
         std::error_code ec;
@@ -417,16 +421,16 @@ GifExportSummary export_gif_from_frames(const std::vector<gifler::core::BgraFram
 
         gifler::win32::ProcessResult result{};
         if (candidate.engine == GifEngine::Gifski) {
-            if (!ensureMaterialized(candidate.fps)) {
+            if (!ensureMaterialized(candidate.fps, attemptProgress)) {
                 summary.message = L"Could not prepare PNG frames: " + error;
                 return summary;
             }
             result = run_gifski(*request.gifskiPath, frameGlob, rawOutput, candidate, request.canceled);
         } else if (frames_are_streamable(frames)) {
             result = run_ffmpeg_palette_streamed(*request.ffmpegPath, frames, rawOutput, candidate,
-                                                 std::max(1, request.requestedFps), request.dither, reportProgress, request.canceled);
+                                                 std::max(1, request.requestedFps), request.dither, attemptProgress, request.canceled);
         } else {
-            if (!ensureMaterialized(candidate.fps)) {
+            if (!ensureMaterialized(candidate.fps, attemptProgress)) {
                 summary.message = L"Could not prepare PNG frames: " + error;
                 return summary;
             }
@@ -455,6 +459,7 @@ GifExportSummary export_gif_from_frames(const std::vector<gifler::core::BgraFram
             continue;
         }
         if (target.enabled && internalTargetBytes > 0 && size > internalTargetBytes) {
+            exceededTarget = true;
             lastFailure = std::format(L"{} produced {:.2f} MB, above the {:.2f} MB internal target.",
                                       engine_name(candidate.engine), static_cast<double>(size) / (1024.0 * 1024.0),
                                       target.internalSafetyTargetMb);
@@ -480,6 +485,9 @@ GifExportSummary export_gif_from_frames(const std::vector<gifler::core::BgraFram
     }
 
     summary.message = lastFailure.empty() ? L"No GIF candidate produced an output file." : lastFailure;
+    if (!(request.canceled && request.canceled()) && exceededTarget) {
+        summary.message += L" Choose a larger size target or No limit, or trim the recording.";
+    }
     std::error_code ec;
     std::filesystem::remove_all(workDir, ec);
     return summary;
@@ -595,8 +603,9 @@ VideoExportSummary export_video_from_frames(const std::vector<gifler::core::Bgra
         const int crf = std::clamp(40 - request.quality * 24 / 100, 16, 34);
         std::vector<std::wstring> options{L"-vf", social ? build_social_video_filter({frames.front().width, frames.front().height}, width)
                                                                        : ffmpeg_video_scale_filter(fps, width), L"-c:v", L"libx264", L"-pix_fmt",
-                             L"yuv420p", L"-preset", L"veryfast", L"-threads", L"2", L"-crf", std::to_wstring(crf),
+                             L"yuv420p", L"-preset", L"veryfast", L"-threads", L"2",
                              L"-movflags", L"+faststart"};
+        if (request.targetMb <= 0) options.insert(options.end(), {L"-crf", std::to_wstring(crf)});
         if (social) options.insert(options.end(), {L"-profile:v", L"high", L"-level:v", L"4.1",
             L"-x264-params", L"open-gop=0", L"-g", L"60", L"-field_order", L"progressive"});
         result = encode(std::move(options));

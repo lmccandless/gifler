@@ -1,12 +1,35 @@
-param([string] $Ffmpeg = 'ffmpeg.exe', [string] $Ffprobe = 'ffprobe.exe')
+param([string] $Ffmpeg = 'ffmpeg.exe', [string] $Ffprobe = 'ffprobe.exe',
+      [ValidateSet('Debug', 'Release')][string] $Configuration = 'Debug')
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
 . "$PSScriptRoot\common.ps1"
-$preset = Get-GiflerVisualStudioPreset -Configuration Debug
+$preset = Get-GiflerVisualStudioPreset -Configuration $Configuration
 $encoder = (Get-Command $Ffmpeg -ErrorAction Stop).Source
 $probe = (Get-Command $Ffprobe -ErrorAction Stop).Source
 $output = Join-Path (Get-Location) 'artifacts/export-smoke'
-Invoke-GiflerNativeCommand "build/$($preset.BinaryDir)/Debug/gifler_export_smoke.exe" $encoder $output
+Invoke-GiflerNativeCommand "build/$($preset.BinaryDir)/$Configuration/gifler_export_smoke.exe" $encoder $output $probe
+foreach ($name in @('import-social.mp4', 'import-regular.mp4', 'import-short.mp4', 'import.webm', 'import.gif')) {
+    $path = Join-Path $output $name
+    $info = (& $probe -v error -show_streams -show_format -of json $path) | ConvertFrom-Json
+    if ($LASTEXITCODE) { throw "Could not probe $name" }
+    $video = $info.streams | Where-Object codec_type -eq 'video'
+    $audio = $info.streams | Where-Object codec_type -eq 'audio'
+    $duration = if ($name -eq 'import-short.mp4') { 0.5 } else { 1.25 }
+    if (!$video -or [math]::Abs([double]$info.format.duration - $duration) -gt 0.10) {
+        throw "Imported video duration mismatch: $name"
+    }
+    if ($name -like '*.mp4' -and ($video.codec_name -ne 'h264' -or $audio.codec_name -ne 'aac')) {
+        throw "Imported MP4 is missing H.264 video or AAC audio: $name"
+    }
+    if ($name -eq 'import-social.mp4' -and ($video.r_frame_rate -ne '30/1' -or $video.pix_fmt -ne 'yuv420p' -or
+        [long]$info.format.size -gt 10 * 1024 * 1024)) { throw 'Imported Social / X preset mismatch' }
+    if ($name -eq 'import.webm' -and ($video.codec_name -ne 'vp9' -or $audio.codec_name -ne 'opus')) {
+        throw 'Imported WebM is missing VP9 video or Opus audio'
+    }
+    Write-Host "Imported $name verified: $($info.format.duration)s, $($info.format.size) bytes"
+}
+$importWebP = [IO.File]::ReadAllBytes((Join-Path $output 'import.webp'))
+if ([Text.Encoding]::ASCII.GetString($importWebP) -notmatch 'ANMF') { throw 'Imported WebP is not animated' }
 foreach ($extension in @('mp4', 'webm', 'gif')) {
     $path = Join-Path $output "ten-seconds.$extension"
     $json = & $probe -v error -count_frames -show_streams -show_format -of json $path
@@ -21,6 +44,25 @@ foreach ($extension in @('mp4', 'webm', 'gif')) {
         if (!$audio) { throw "$extension has no audio" }
     }
     Write-Host "$extension verified: $($info.format.duration)s, $($video.nb_read_frames) frames"
+}
+$retryPath = Join-Path $output 'size-target-retries.gif'
+$retryInfo = (& $probe -v error -count_frames -show_streams -show_format -of json $retryPath) | ConvertFrom-Json
+if ($LASTEXITCODE -or [math]::Abs([double]$retryInfo.format.duration - 3) -gt 0.15 -or
+    [double]$retryInfo.format.size -gt 0.19 * 1024 * 1024) { throw 'GIF size-target retries lost duration or exceeded the budget' }
+Write-Host "Size-target GIF verified: $($retryInfo.format.duration)s, $($retryInfo.format.size) bytes"
+foreach ($extension in @('mp4', 'gif')) {
+    $name = if ($extension -eq 'mp4') { 'disk-backed-20mb.mp4' } else { 'disk-backed.gif' }
+    $path = Join-Path $output $name
+    $json = & $probe -v error -count_frames -show_streams -show_format -of json $path
+    if ($LASTEXITCODE) { throw "ffprobe failed for $path" }
+    $info = $json | ConvertFrom-Json
+    $video = $info.streams | Where-Object codec_type -eq 'video' | Select-Object -First 1
+    if ([math]::Abs([double]$info.format.duration - 10) -gt 0.15 -or [int]$video.nb_read_frames -ne 300) {
+        throw "Disk-backed $extension lost duration or frames"
+    }
+    if ($extension -eq 'mp4' -and (([double]$info.format.size -gt 20 * 1024 * 1024) -or
+        !($info.streams | Where-Object codec_type -eq 'audio'))) { throw 'Disk-backed MP4 lost audio or exceeded 20 MB' }
+    Write-Host "Disk-backed $extension verified: $($info.format.duration)s, $($video.nb_read_frames) frames"
 }
 # Inspect animated WebP's RIFF frame durations without depending on decoder support.
 $bytes = [IO.File]::ReadAllBytes((Join-Path $output 'ten-seconds.webp'))

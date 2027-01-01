@@ -53,6 +53,15 @@ AppSettings load_settings_or_defaults(const std::filesystem::path& path) {
                 settings.captureCursor = value == "true" || value == "1";
             } else if (key == "captureAudio") {
                 settings.captureAudio = value == "true" || value == "1";
+            } else if (key == "playbackVolume") {
+                settings.playbackVolume = std::stoi(value);
+            } else if (key == "audioCalibrationDevice") {
+                settings.audioCalibrationDevice = value;
+            } else if (key == "audioLevelGain") {
+                settings.audioLevelGain = std::stod(value);
+            } else if (key == "outputPercent") {
+                const int percent = std::stoi(value);
+                if (percent >= 10 && percent <= 200) settings.outputPercent = percent;
             } else if (key == "captureAspectRatio") {
                 settings.captureAspectRatio = std::stoi(value);
             } else if (key == "socialMp4") {
@@ -82,6 +91,9 @@ AppSettings load_settings_or_defaults(const std::filesystem::path& path) {
         settings.captureAspectRatio = 0;
     if (settings.mp4AudioSampleRate != 44100 && settings.mp4AudioSampleRate != 48000)
         settings.mp4AudioSampleRate = 48000;
+    if (settings.playbackVolume < 0 || settings.playbackVolume > 100) settings.playbackVolume = 100;
+    if (!std::isfinite(settings.audioLevelGain) || settings.audioLevelGain < 0.25 || settings.audioLevelGain > 64)
+        settings.audioLevelGain = 1;
     if (!std::isfinite(settings.target.displayTargetMb) || settings.target.displayTargetMb < 0 ||
         settings.target.displayTargetMb > 100) settings.target.displayTargetMb = 10;
     settings.target.internalSafetyTargetMb = settings.target.displayTargetMb * 0.95;
@@ -99,6 +111,10 @@ void save_settings_best_effort(const std::filesystem::path& path, const AppSetti
         output << "lastExportFormat=" << settings.lastExportFormat << "\n";
         output << "captureCursor=" << bool_text(settings.captureCursor) << "\n";
         output << "captureAudio=" << bool_text(settings.captureAudio) << "\n";
+        output << "playbackVolume=" << settings.playbackVolume << "\n";
+        output << "audioCalibrationDevice=" << settings.audioCalibrationDevice << "\n";
+        output << "audioLevelGain=" << settings.audioLevelGain << "\n";
+        output << "outputPercent=" << settings.outputPercent << "\n";
         output << "captureAspectRatio=" << settings.captureAspectRatio << "\n";
         output << "socialMp4=" << bool_text(settings.socialMp4) << "\n";
         output << "mp4AudioSampleRate=" << settings.mp4AudioSampleRate << "\n";

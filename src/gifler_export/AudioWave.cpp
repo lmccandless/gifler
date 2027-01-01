@@ -1,4 +1,5 @@
 #include "gifler_export/AudioWave.h"
+#include "gifler_core/AudioLevels.h"
 #include <algorithm>
 #include <fstream>
 #include <limits>
@@ -25,7 +26,9 @@ void write_audio_wave(const std::filesystem::path& path, const gifler::core::Aud
     if (fmtSize & 1) stream.put(0);
     stream.write("data", 4); u32(static_cast<std::uint32_t>(dataSize));
     std::int64_t elapsedTicks = 0, emitted = 0;
-    const char silence[4096]{};
+    char silence[4096]{};
+    std::fill(std::begin(silence), std::end(silence), static_cast<char>(gifler::core::audio_silence_byte(audio)));
+    std::vector<std::byte> adjusted;
     for (const auto& frame : frames) {
         elapsedTicks += std::max<std::int64_t>(0, frame.durationTicks);
         const auto boundary = elapsedTicks * audio.sampleRate / 10'000'000;
@@ -34,7 +37,19 @@ void write_audio_wave(const std::filesystem::path& path, const gifler::core::Aud
         const auto offset = static_cast<std::size_t>(std::max<std::int64_t>(0, frame.timestampTicks) *
                             audio.sampleRate / 10'000'000) * audio.blockAlign;
         const auto available = offset < audio.samples.size() ? std::min(bytes, audio.samples.size() - offset) : 0;
-        if (available) stream.write(reinterpret_cast<const char*>(audio.samples.data() + offset), available);
+        if (available) {
+            if (audio.levelGain == 1) stream.write(reinterpret_cast<const char*>(audio.samples.data() + offset), available);
+            else {
+                std::size_t written = 0;
+                while (written < available) {
+                    const auto chunk = std::min<std::size_t>(available - written, 64 * 1024 / audio.blockAlign * audio.blockAlign);
+                    adjusted.assign(audio.samples.begin() + offset + written, audio.samples.begin() + offset + written + chunk);
+                    gifler::core::apply_audio_gain(adjusted, audio);
+                    stream.write(reinterpret_cast<const char*>(adjusted.data()), static_cast<std::streamsize>(chunk));
+                    written += chunk;
+                }
+            }
+        }
         auto remaining = bytes - available;
         while (remaining) {
             const auto chunk = std::min(remaining, sizeof(silence));

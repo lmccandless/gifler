@@ -21,11 +21,20 @@ struct ExportTargetSettings {
     bool allowVeryLowColorGif = false;
 };
 
+constexpr int output_pixels(int pixels, int percent) {
+    const auto rounded = (static_cast<long long>(pixels) * percent + 50) / 100;
+    return rounded > 0 ? static_cast<int>(rounded) : 1;
+}
+
 struct AppSettings {
+    int outputPercent = 100;
     int defaultFps = 10;
     int lastExportFormat = 0;
     bool captureCursor = true;
     bool captureAudio = false;
+    int playbackVolume = 100;
+    std::string audioCalibrationDevice;
+    double audioLevelGain = 1;
     int captureAspectRatio = 0;
     bool socialMp4 = false;
     int mp4AudioSampleRate = 48000;

@@ -3,49 +3,84 @@
 #include "gifler_core/FrameDiffer.h"
 #include "gifler_core/Frame.h"
 
-#include <optional>
+#include <memory>
+#include <functional>
+#include <type_traits>
 #include <vector>
 
 namespace gifler::record {
 
-class DuplicateFrameCoalescer {
+template<class Allocator = std::allocator<gifler::core::BgraFrame>>
+class BasicDuplicateFrameCoalescer {
 public:
-    void push(gifler::core::BgraFrame frame) {
-        if (!previous_) {
-            frame.changedBounds = gifler::core::PixelRect{0, 0, frame.width, frame.height};
-            previous_ = std::move(frame);
-            return;
-        }
+    using FrameVector = std::vector<gifler::core::BgraFrame, Allocator>;
 
-        if (previous_->width != frame.width || previous_->height != frame.height || previous_->stride != frame.stride) {
-            completed_.push_back(std::move(*previous_));
-            frame.changedBounds = gifler::core::PixelRect{0, 0, frame.width, frame.height};
-            previous_ = std::move(frame);
-            return;
-        }
+    explicit BasicDuplicateFrameCoalescer(std::size_t maxBytes, Allocator allocator = {})
+        : frames_(allocator), maxBytes_(maxBytes) {}
 
-        auto diff = gifler::core::diff_bgra_frames(*previous_, frame);
-        if (diff.identical) {
-            previous_->durationTicks += frame.durationTicks;
-            return;
-        }
-
-        completed_.push_back(std::move(*previous_));
-        frame.changedBounds = diff.changedBounds;
-        previous_ = std::move(frame);
+    void set_pixel_retainer(std::function<void(gifler::core::BgraFrame&)> retainer) {
+        retainPixels_ = std::move(retainer);
     }
 
-    std::vector<gifler::core::BgraFrame> finish() {
-        if (previous_) {
-            completed_.push_back(std::move(*previous_));
-            previous_.reset();
+    [[nodiscard]] bool push(gifler::core::BgraFrame frame) {
+        frame.changedBounds = gifler::core::PixelRect{0, 0, frame.width, frame.height};
+        if (!frames_.empty()) {
+            auto& previous = frames_.back();
+            if (previous.width == frame.width && previous.height == frame.height && previous.stride == frame.stride) {
+                const auto diff = gifler::core::diff_bgra_frames(previous, frame);
+                if (diff.identical) {
+                    previous.durationTicks += frame.durationTicks;
+                    return true;
+                }
+                frame.changedBounds = diff.changedBounds;
+            }
         }
-        return std::move(completed_);
+
+        if (retainPixels_) retainPixels_(frame);
+        const auto retained = retained_bytes();
+        if (retained > maxBytes_) return false;
+        const auto available = maxBytes_ - retained;
+        const auto pixelBytes = frame.pixels.capacity() + (frame.storedPixels ? frame.storedPixels->resident_bytes() : 0);
+        const auto cursorBytes = frame.cursor ? frame.cursor->bgraPixels.capacity() : 0;
+        if (pixelBytes > available || cursorBytes > available - pixelBytes) {
+            return false;
+        }
+        const auto frameBytes = pixelBytes + cursorBytes;
+        if (frames_.size() == frames_.capacity()) {
+            const auto maxCapacity = (maxBytes_ - bufferBytes_ - frameBytes) / sizeof(gifler::core::BgraFrame);
+            if (maxCapacity <= frames_.size()) {
+                return false;
+            }
+            const auto capacity = frames_.capacity();
+            const auto nextCapacity = capacity == 0 ? 1 : (capacity <= maxCapacity / 2 ? capacity * 2 : maxCapacity);
+            frames_.reserve(nextCapacity);
+        }
+
+        // Commit only after allocation succeeds; accepted frames remain recoverable on failure.
+        frames_.push_back(std::move(frame));
+        bufferBytes_ += frameBytes;
+        return true;
+    }
+
+    [[nodiscard]] std::size_t retained_bytes() const noexcept {
+        return bufferBytes_ + frames_.capacity() * sizeof(gifler::core::BgraFrame);
+    }
+
+    void finish_into(FrameVector& destination) noexcept {
+        // Even MSVC's Debug vector move constructor allocates; swapping existing vectors does not.
+        frames_.swap(destination);
+        frames_.clear();
+        bufferBytes_ = 0;
     }
 
 private:
-    std::optional<gifler::core::BgraFrame> previous_{};
-    std::vector<gifler::core::BgraFrame> completed_{};
+    static_assert(std::is_nothrow_move_constructible_v<gifler::core::BgraFrame>);
+    FrameVector frames_;
+    std::size_t maxBytes_;
+    std::size_t bufferBytes_ = 0;
+    std::function<void(gifler::core::BgraFrame&)> retainPixels_;
 };
+
+using DuplicateFrameCoalescer = BasicDuplicateFrameCoalescer<>;
 
 } // namespace gifler::record

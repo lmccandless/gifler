@@ -25,7 +25,7 @@ public:
     [[nodiscard]] std::size_t total_pixel_bytes() const noexcept {
         std::size_t total = 0;
         for (const auto& frame : frames_) {
-            total += frame.pixels.size();
+            total += frame.pixel_byte_size();
         }
         return total;
     }

@@ -2,6 +2,17 @@
 
 Fill this in as soon as each spike is run.
 
+## 2026-11-24 Video Import Verification
+
+- S05 produced 12 export candidates with the default 10 MB target. The native
+  export smoke also verified that recorded GIF size retries preserve duration.
+- S02 enumerated both attached displays. DXGI desktop duplication returned
+  access denied in the automation session, so live capture alignment stays on
+  the manual desktop checklist.
+- The native app smoke exercises capture-hole hit testing, Save/Copy routing,
+  and import via a shell file-drop message. Import loads a completed recording
+  directly into the main viewfinder and uses the existing export controls.
+
 ## 2026-09-08 Chrome and FPS Follow-up
 
 - Dropdown-width follow-up: native font measurement now determines FPS/format

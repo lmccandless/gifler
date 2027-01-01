@@ -1,20 +1,27 @@
 #include "gifler_app/MainWindow.h"
 #include "gifler_app/FpsDialog.h"
 #include "gifler_core/AspectRatio.h"
+#include "gifler_record/AudioLevelCalibration.h"
+#include "gifler_record/DiskFrameSpool.h"
+#include "gifler_win32/Win32Util.h"
 
 #include "gifler_editor/EditorWindow.h"
 #include "gifler_win32/Clipboard.h"
 #include "gifler_win32/Dpi.h"
+#include "gifler_win32/Screenshot.h"
 #include "gifler_win32/WindowRegion.h"
 
 #include <commdlg.h>
 #include <commctrl.h>
+#include <shellapi.h>
 #include <windowsx.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <format>
 #include <fstream>
+#include <cmath>
 
 namespace gifler::app {
 namespace {
@@ -22,16 +29,14 @@ namespace {
 constexpr wchar_t WindowClassName[] = L"GiflerNativeMainWindow";
 constexpr UINT_PTR PreviewTimerId = 3001;
 constexpr UINT_PTR RecorderTimerId = 3002;
+constexpr UINT_PTR ScreenshotNoticeTimerId = 3003;
+constexpr int ScreenshotHotkeyId = 1;
+constexpr int OutputPresets[]{25, 50, 75, 100, 125, 150, 200};
 constexpr UINT SaveProgressMessage = WM_APP + 1;
 constexpr UINT SaveCompleteMessage = WM_APP + 2;
-
-int duration_ticks_to_timer_ms(std::int64_t durationTicks) {
-    if (durationTicks <= 0) {
-        return 100;
-    }
-    const auto ms = static_cast<int>(durationTicks / 10'000);
-    return std::clamp(ms, 16, 1000);
-}
+constexpr UINT SaveAttemptMessage = WM_APP + 4;
+constexpr UINT ImportCompleteMessage = WM_APP + 5;
+constexpr UINT ScreenshotCompleteMessage = WM_APP + 6;
 
 std::wstring media_format_name(int format) {
     if (format == 0) {
@@ -91,6 +96,7 @@ bool MainWindow::create(HINSTANCE instance, int showCommand) {
     if (hwnd_ == nullptr) {
         return false;
     }
+    DragAcceptFiles(hwnd_, TRUE);
     SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE);
     fit_window_aspect();
@@ -145,6 +151,22 @@ LRESULT MainWindow::window_proc(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_SIZE:
         layout();
         return 0;
+    case WM_ENTERSIZEMOVE:
+        windowMoved_ = false;
+        break;
+    case WM_MOVING:
+        windowMoved_ = true;
+        break;
+    case WM_CANCELMODE:
+        windowMoved_ = false;
+        break;
+    case WM_EXITSIZEMOVE: {
+        POINT point{};
+        if (GetCursorPos(&point)) finish_window_drag(point,
+            (GetAsyncKeyState(VK_CONTROL) & 0x8000) && !(GetAsyncKeyState(VK_ESCAPE) & 0x8000));
+        windowMoved_ = false;
+        break;
+    }
     case WM_WINDOWPOSCHANGING: {
         auto& position = *reinterpret_cast<WINDOWPOS*>(lParam);
         if (settings_.captureAspectRatio && !(position.flags & SWP_NOSIZE) && !IsIconic(hwnd_) && position.cx > 0 && position.cy > 0) {
@@ -221,27 +243,102 @@ LRESULT MainWindow::window_proc(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_DRAWITEM:
         draw_button(*reinterpret_cast<DRAWITEMSTRUCT*>(lParam));
         return TRUE;
+    case HoverChangedMessage: {
+        const int control = static_cast<int>(wParam);
+        if (lParam) hoveredControl_ = control;
+        else if (hoveredControl_ == control) hoveredControl_ = 0;
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        RECT header{0, 0, client.right, scaled(34)};
+        InvalidateRect(hwnd_, &header, FALSE);
+        return 0;
+    }
     case WM_NCHITTEST:
         return hit_test(lParam);
+    case WM_ACTIVATE:
+        set_screenshot_hotkey(LOWORD(wParam) != WA_INACTIVE && !HIWORD(wParam) && IsWindowEnabled(hwnd_));
+        break;
+    case WM_ENABLE:
+        set_screenshot_hotkey(wParam && GetForegroundWindow() == hwnd_ && !IsIconic(hwnd_));
+        break;
+    case WM_HOTKEY:
+        if (wParam == ScreenshotHotkeyId) {
+            if (screenshotHotkeyRegistered_ && GetForegroundWindow() == hwnd_ &&
+                IsWindowVisible(hwnd_) && IsWindowEnabled(hwnd_) && !IsIconic(hwnd_)) {
+                start_screenshot();
+            }
+            return 0;
+        }
+        break;
+    case ScreenshotCompleteMessage:
+        if (screenshotThread_.joinable()) screenshotThread_.join();
+        if (screenshotResult_.empty()) show_screenshot_notice(L"Screenshot save failed", false);
+        else {
+            latestScreenshot_ = std::move(screenshotResult_);
+            EnableMenuItem(commandMenu_, RevealScreenshot, MF_BYCOMMAND | MF_ENABLED);
+            show_screenshot_notice(L"Screenshot captured", true);
+        }
+        return 0;
+    case WM_DROPFILES: {
+        const auto drop = reinterpret_cast<HDROP>(wParam);
+        const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+        std::wstring source;
+        if (count == 1 && !recording_ && !saving_) {
+            const auto length = DragQueryFileW(drop, 0, nullptr, 0);
+            source.resize(length + 1);
+            source.resize(DragQueryFileW(drop, 0, source.data(), length + 1));
+        }
+        DragFinish(drop);
+        if (recording_ || saving_) set_status(L"Finish the current operation before opening a video.");
+        else if (count != 1) set_status(L"Drop one video at a time.");
+        else if (!source.empty()) start_import(std::move(source));
+        return 0;
+    }
     case WM_COMMAND: {
         const int id = LOWORD(wParam);
+        if (id == CaptureScreenshot) { start_screenshot(); return 0; }
+        if (id == RevealScreenshot || id == ScreenshotNotice) {
+            if (!latestScreenshot_.empty() && !win32::reveal_screenshot(latestScreenshot_))
+                show_screenshot_notice(L"Could not open screenshot", false);
+            return 0;
+        }
         if (id == CloseButton) { SendMessageW(hwnd_, WM_CLOSE, 0, 0); return 0; }
         if (id == MinimizeButton) { ShowWindow(hwnd_, SW_MINIMIZE); return 0; }
         if (id == MaximizeButton) { ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE); return 0; }
         if (id == FpsButton) { if (!recording_ && !saving_) show_popup(fpsMenu_, id); return 0; }
         if (id == FormatButton) { if (!saving_) show_popup(exportMenu_, id); return 0; }
         if (id == MoreButton) { if (!saving_) show_popup(commandMenu_, id); return 0; }
+        if (id == OpenVideo && !recording_ && !saving_) {
+            open_video_file();
+            return 0;
+        }
+        if (id == VolumeButton) { if (!recording_) show_playback_volume(); return 0; }
         if (saving_) {
             if (id == SaveButton) {
                 cancelExport_ = true;
-                set_status(L"Canceling export...");
+                set_status(importing_ ? L"Canceling import..." : L"Canceling export...");
                 return 0;
             }
             set_status(saveProgressLabel_ + L" in progress");
             return 0;
         }
+        if ((id == CalibrateAudio || id == ResetAudioLevel) && !recording_) {
+            calibrate_audio_level(id == ResetAudioLevel);
+            return 0;
+        }
         if (id >= AspectFree && id < AspectFree + static_cast<int>(gifler::core::CaptureAspectRatios.size())) {
             select_aspect_ratio(id - AspectFree);
+            return 0;
+        }
+        if (id == OutputCustom || (id >= OutputCustom + 10 && id <= OutputCustom + 200)) {
+            const auto percent = id == OutputCustom ? prompt_output_percent(hwnd_, settings_.outputPercent)
+                                                    : std::optional<int>{id - OutputCustom};
+            if (percent && *percent != settings_.outputPercent) {
+                settings_.outputPercent = *percent;
+                preparedMediaPath_.clear();
+                save_preferences();
+                update_menu_state();
+            }
             return 0;
         }
         if (id == Audio48k || id == Audio441k) {
@@ -262,14 +359,25 @@ LRESULT MainWindow::window_proc(UINT message, WPARAM wParam, LPARAM lParam) {
             preparedMediaPath_.clear();
             save_preferences();
             update_menu_state();
-            set_status(id == TargetNone ? L"Export size: no limit" : std::format(L"Export target: {} MB", id - TargetNone));
+            set_status(id == TargetNone ? L"Export size: no limit" : std::format(L"Export size limit: {} MB", id - TargetNone));
         } else if (id == RecButton) {
             if (recording_) {
                 stop_recording();
             } else {
                 start_recording();
             }
-        } else if (id == CursorButton) {
+        } else if (id == PauseRecordingButton && recording_) {
+            try {
+                if (recorder_.state() == gifler::record::RecorderState::Paused) {
+                    if (recorder_.resume()) set_status(L"Recording resumed");
+                } else if (recorder_.pause()) {
+                    set_status(L"Recording paused");
+                }
+            } catch (const std::bad_alloc&) {
+                set_status(L"Could not pause recording");
+            }
+            update_menu_state();
+        } else if (id == CursorButton && !recording_) {
             captureCursor_ = !captureCursor_;
             save_preferences();
             update_menu_state();
@@ -313,20 +421,41 @@ LRESULT MainWindow::window_proc(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case SaveProgressMessage: {
+        if (!saving_ || cancelExport_) return 0;
         const int progress = std::clamp(static_cast<int>(wParam), 0, 100);
         SendMessageW(saveProgress_, PBM_SETPOS, progress, 0);
-        set_status(std::format(L"{}: {}%", saveProgressLabel_, progress));
+        set_status(saveAttemptCount_ > 1
+            ? std::format(L"{}: {}% | Attempt {}/{}", saveProgressLabel_, progress, saveAttempt_, saveAttemptCount_)
+            : std::format(L"{}: {}%", saveProgressLabel_, progress));
+        return 0;
+    }
+    case SaveAttemptMessage: {
+        if (!saving_) return 0;
+        saveAttempt_ = static_cast<std::size_t>(wParam);
+        saveAttemptCount_ = static_cast<std::size_t>(lParam);
         return 0;
     }
     case SaveCompleteMessage:
         finish_save();
         return 0;
+    case ImportCompleteMessage:
+        finish_import();
+        return 0;
     case WM_TIMER:
+        if (wParam == ScreenshotNoticeTimerId) {
+            KillTimer(hwnd_, ScreenshotNoticeTimerId);
+            screenshotNoticeVisible_ = false;
+            RECT client{};
+            GetClientRect(hwnd_, &client);
+            layout_chrome(client.right, client.bottom);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
         if (wParam == RecorderTimerId) {
-            if (recording_ && recorder_.state() == gifler::record::RecorderState::Failed) {
-                const auto error = recorder_.last_error();
+            if (recording_ && (recorder_.state() == gifler::record::RecorderState::Failed ||
+                               recorder_.state() == gifler::record::RecorderState::DiskLimitReached ||
+                               recorder_.state() == gifler::record::RecorderState::MemoryLimitReached)) {
                 stop_recording();
-                set_status(L"Recording stopped: " + error);
             }
             return 0;
         }
@@ -336,9 +465,20 @@ LRESULT MainWindow::window_proc(UINT message, WPARAM wParam, LPARAM lParam) {
                 KillTimer(hwnd_, PreviewTimerId);
                 return 0;
             }
-            previewFrameIndex_ = (previewFrameIndex_ + 1) % frames.size();
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            update_preview_timer();
+            const auto next = previewTimeline_.frame_at(preview_position_ticks());
+            if (next != previewFrameIndex_) {
+                previewFrameIndex_ = next;
+                const auto viewfinder = viewfinder_client_rect();
+                RECT dirty{viewfinder.left(), viewfinder.top(), viewfinder.right(), viewfinder.bottom()};
+                InvalidateRect(hwnd_, &dirty, FALSE);
+            }
+            if (!previewAudioErrorShown_) {
+                const auto error = previewAudio_.error();
+                if (!error.empty()) {
+                    previewAudioErrorShown_ = true;
+                    set_status(L"Playback | " + error);
+                }
+            }
             return 0;
         }
         return 0;
@@ -359,6 +499,13 @@ LRESULT MainWindow::window_proc(UINT message, WPARAM wParam, LPARAM lParam) {
         SetDCBrushColor(reinterpret_cast<HDC>(wParam), highContrast_ ? GetSysColor(COLOR_BTNFACE) : RGB(28, 29, 30));
         return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
     case WM_DESTROY:
+        set_screenshot_hotkey(false);
+        KillTimer(hwnd_, ScreenshotNoticeTimerId);
+        if (screenshotThread_.joinable()) screenshotThread_.join();
+        DragAcceptFiles(hwnd_, FALSE);
+        stop_preview_playback();
+        volumePopup_.close();
+        backBuffer_.clear();
         resizeOverlay_.close();
         cancelExport_ = true;
         KillTimer(hwnd_, PreviewTimerId);
@@ -393,6 +540,11 @@ void MainWindow::create_menu() {
     fpsMenu_ = CreatePopupMenu();
     exportMenu_ = CreatePopupMenu();
     targetMenu_ = CreatePopupMenu();
+    outputMenu_ = CreatePopupMenu();
+    for (int percent : OutputPresets)
+        AppendMenuW(outputMenu_, MF_STRING, OutputCustom + percent,
+                    percent == 100 ? L"Original (100%)" : std::format(L"{}%", percent).c_str());
+    AppendMenuW(outputMenu_, MF_STRING, OutputCustom, L"Custom...");
     aspectMenu_ = CreatePopupMenu();
     audioRateMenu_ = CreatePopupMenu();
     int aspectIndex = 0;
@@ -423,12 +575,18 @@ void MainWindow::create_menu() {
     AppendMenuW(exportMenu_, MF_STRING, ExportWebP, L"Animated WebP");
     AppendMenuW(exportMenu_, MF_STRING, ExportWebM, L"WebM VP9");
     AppendMenuW(exportMenu_, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(exportMenu_, MF_POPUP, reinterpret_cast<UINT_PTR>(targetMenu_), L"Size target");
+    AppendMenuW(exportMenu_, MF_POPUP, reinterpret_cast<UINT_PTR>(targetMenu_), L"Maximum file size");
     AppendMenuW(exportMenu_, MF_POPUP, reinterpret_cast<UINT_PTR>(audioRateMenu_), L"MP4 audio rate");
 
     AppendMenuW(commandMenu_, MF_STRING, PlayButton, L"Play");
+    AppendMenuW(commandMenu_, MF_STRING, CaptureScreenshot, L"Capture PNG screenshot\tPrint Screen");
+    AppendMenuW(commandMenu_, MF_STRING | MF_GRAYED, RevealScreenshot, L"Show latest screenshot");
+    AppendMenuW(commandMenu_, MF_POPUP, reinterpret_cast<UINT_PTR>(outputMenu_), L"Output size");
+    AppendMenuW(commandMenu_, MF_STRING, VolumeButton, L"Playback volume...");
     AppendMenuW(commandMenu_, MF_STRING, CursorButton, L"Record Cursor");
     AppendMenuW(commandMenu_, MF_STRING, AudioButton, L"Record system audio");
+    AppendMenuW(commandMenu_, MF_STRING, CalibrateAudio, L"Calibrate recording level...");
+    AppendMenuW(commandMenu_, MF_STRING, ResetAudioLevel, L"Reset recording level");
     AppendMenuW(commandMenu_, MF_POPUP, reinterpret_cast<UINT_PTR>(aspectMenu_), L"Capture aspect ratio");
     AppendMenuW(commandMenu_, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(commandMenu_, MF_STRING, EditButton, L"Edit");
@@ -437,6 +595,8 @@ void MainWindow::create_menu() {
     AppendMenuW(commandMenu_, MF_POPUP, reinterpret_cast<UINT_PTR>(exportMenu_), L"Export format");
     AppendMenuW(commandMenu_, MF_STRING, CopyGifButton, L"Copy recording");
     AppendMenuW(commandMenu_, MF_STRING, SaveButton, L"Save recording...");
+    AppendMenuW(commandMenu_, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(commandMenu_, MF_STRING, OpenVideo, L"Import video...");
     update_menu_state();
 }
 
@@ -447,6 +607,12 @@ void MainWindow::update_menu_state() {
     ModifyMenuW(commandMenu_, PlayButton, MF_BYCOMMAND | MF_STRING, PlayButton, previewPlaying_ ? L"Pause" : L"Play");
     CheckMenuItem(commandMenu_, CursorButton, MF_BYCOMMAND | (captureCursor_ ? MF_CHECKED : MF_UNCHECKED));
     const UINT enabled = saving_ ? MF_GRAYED : MF_ENABLED;
+    const int percent = settings_.outputPercent;
+    const bool custom = std::find(std::begin(OutputPresets), std::end(OutputPresets), percent) == std::end(OutputPresets);
+    ModifyMenuW(outputMenu_, OutputCustom, MF_BYCOMMAND | MF_STRING, OutputCustom,
+                custom ? std::format(L"Custom ({}%)...", percent).c_str() : L"Custom...");
+    CheckMenuRadioItem(outputMenu_, OutputCustom, OutputCustom + 200,
+                       custom ? OutputCustom : OutputCustom + percent, MF_BYCOMMAND);
     CheckMenuRadioItem(aspectMenu_, AspectFree, AspectFree + 6, AspectFree + settings_.captureAspectRatio, MF_BYCOMMAND);
     for (int i = 0; i < static_cast<int>(gifler::core::CaptureAspectRatios.size()); ++i)
         EnableMenuItem(aspectMenu_, AspectFree + i, MF_BYCOMMAND | ((saving_ || recording_) ? MF_GRAYED : MF_ENABLED));
@@ -454,13 +620,17 @@ void MainWindow::update_menu_state() {
         settings_.mp4AudioSampleRate == 44100 ? Audio441k : Audio48k, MF_BYCOMMAND);
     CheckMenuItem(commandMenu_, AudioButton, MF_BYCOMMAND | (settings_.captureAudio ? MF_CHECKED : MF_UNCHECKED));
     EnableMenuItem(commandMenu_, AudioButton, MF_BYCOMMAND | ((saving_ || recording_) ? MF_GRAYED : MF_ENABLED));
+    EnableMenuItem(commandMenu_, CalibrateAudio, MF_BYCOMMAND | ((saving_ || recording_) ? MF_GRAYED : MF_ENABLED));
+    EnableMenuItem(commandMenu_, ResetAudioLevel, MF_BYCOMMAND | ((saving_ || recording_) ? MF_GRAYED : MF_ENABLED));
     for (const int mb : {0, 5, 10, 20, 50, 100}) {
         CheckMenuItem(targetMenu_, TargetNone + mb, MF_BYCOMMAND |
             (settings_.target.displayTargetMb == mb ? MF_CHECKED : MF_UNCHECKED));
     }
     const bool hasFrames = !recording_ && !active_frames().empty();
     EnableMenuItem(commandMenu_, CopyGifButton, MF_BYCOMMAND | ((!saving_ && hasFrames) ? MF_ENABLED : MF_GRAYED));
-    ModifyMenuW(commandMenu_, SaveButton, MF_BYCOMMAND | MF_STRING, SaveButton, saving_ ? L"Cancel export" : L"Save recording...");
+    EnableMenuItem(commandMenu_, OpenVideo, MF_BYCOMMAND | ((!saving_ && !recording_) ? MF_ENABLED : MF_GRAYED));
+    ModifyMenuW(commandMenu_, SaveButton, MF_BYCOMMAND | MF_STRING, SaveButton,
+                saving_ ? (importing_ ? L"Cancel import" : L"Cancel export") : L"Save recording...");
     EnableMenuItem(commandMenu_, SaveButton, MF_BYCOMMAND | ((saving_ || hasFrames) ? MF_ENABLED : MF_GRAYED));
     EnableMenuItem(commandMenu_, PlayButton, MF_BYCOMMAND | ((saving_ || recording_) ? MF_GRAYED : MF_ENABLED));
     EnableMenuItem(commandMenu_, CursorButton, MF_BYCOMMAND | enabled);
@@ -577,6 +747,47 @@ void MainWindow::layout() {
     RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
 }
 
+void MainWindow::finish_window_drag(POINT point, bool controlHeld) {
+    const bool fit = windowMoved_ && controlHeld && !recording_ && !saving_;
+    windowMoved_ = false;
+    if (!fit) return;
+    const HWND target = win32::window_under_point_excluding(point, hwnd_);
+    if (!target || !fit_to_window(target)) set_status(L"No window to fit at this position");
+}
+
+bool MainWindow::fit_to_window(HWND target) {
+    if (recording_ || saving_ || GetAncestor(target, GA_ROOTOWNER) == hwnd_) return false;
+    const auto bounds = win32::visible_window_bounds(target);
+    if (!bounds) return false;
+    MONITORINFO monitor{sizeof(monitor)};
+    if (!GetMonitorInfoW(MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
+    settings_.captureAspectRatio = 0;
+    KillTimer(hwnd_, PreviewTimerId);
+    stop_preview_playback();
+    previewMode_ = false;
+    previewPlaying_ = false;
+    if (IsZoomed(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+    // Moving to the target monitor may change DPI, so size once more using the new chrome metrics.
+    auto fitted = *bounds;
+    for (int pass = 0; pass < 2; ++pass) {
+        const auto chrome = capture_chrome_size();
+        // Keep the controls reachable for maximized windows and windows touching screen edges.
+        const gifler::core::PixelRect available{monitor.rcWork.left + scaled(3), monitor.rcWork.top + scaled(34),
+            monitor.rcWork.right - monitor.rcWork.left - chrome.width,
+            monitor.rcWork.bottom - monitor.rcWork.top - chrome.height};
+        fitted = gifler::core::intersection(*bounds, available);
+        if (fitted.empty()) return false;
+        if (!SetWindowPos(hwnd_, HWND_TOPMOST, fitted.x - scaled(3), fitted.y - scaled(34),
+                          fitted.width + chrome.width, fitted.height + chrome.height, SWP_NOACTIVATE)) return false;
+    }
+    layout();
+    save_preferences();
+    update_menu_state();
+    set_status(std::format(L"{} | {} x {}", fitted == *bounds ? L"Fitted window" : L"Fitted visible window area",
+                          fitted.width, fitted.height));
+    return true;
+}
+
 void MainWindow::update_resize_overlay() {
     resizeOverlay_.update(current_capture_rect(), scaled(12), scaled(26),
         IsWindowVisible(hwnd_) && !IsIconic(hwnd_) && !IsZoomed(hwnd_));
@@ -589,14 +800,11 @@ void MainWindow::paint() {
     RECT client{};
     GetClientRect(hwnd_, &client);
 
-    paint_chrome(dc, client);
-
-    const auto viewfinder = viewfinder_client_rect();
-    RECT vf{viewfinder.left(), viewfinder.top(), viewfinder.right(), viewfinder.bottom()};
-    if (previewMode_) {
-        FillRect(dc, &vf, GetSysColorBrush(COLOR_WINDOW));
-        paint_preview_frame(dc);
-    }
+    const bool buffered = backBuffer_.resize(dc, client.right, client.bottom);
+    HDC drawing = buffered ? backBuffer_.dc() : dc;
+    paint_chrome(drawing, client);
+    if (previewMode_) paint_preview_frame(drawing);
+    if (buffered) backBuffer_.present(dc, ps.rcPaint);
 
     EndPaint(hwnd_, &ps);
 }
@@ -639,11 +847,16 @@ void MainWindow::set_status(std::wstring text) {
 
 void MainWindow::start_recording() {
     ++recordingRevision_;
+    stop_preview_playback();
+    decodedPreviewFrame_.reset();
+    previewPixels_.clear();
+    previewPausedTicks_ = 0;
     KillTimer(hwnd_, PreviewTimerId);
     previewMode_ = false;
     previewPlaying_ = false;
     previewFrameIndex_ = 0;
     editedFrames_.clear();
+    importedSource_.clear();
     preparedMediaPath_.clear();
     preparedMediaFrameCount_ = 0;
     preparedMediaFormat_ = -1;
@@ -655,8 +868,13 @@ void MainWindow::start_recording() {
     settings.queueCapacity = 8;
     settings.captureCursor = captureCursor_;
     settings.captureAudio = settings_.captureAudio;
+    settings.audioCalibrationDevice = gifler::win32::utf8_to_wide(settings_.audioCalibrationDevice);
+    settings.audioLevelGain = settings_.audioLevelGain;
 
     const auto captureRect = current_capture_rect();
+    // Finish removing the preview surface before the capture worker can read it.
+    apply_capture_or_preview_region();
+    win32::flush_window_composition(hwnd_);
     try {
         recorder_.start_dxgi(settings, [this] { return capture_rect_snapshot(); });
     } catch (...) {
@@ -666,12 +884,17 @@ void MainWindow::start_recording() {
         return;
     }
     SetTimer(hwnd_, RecorderTimerId, 250, nullptr);
+    update_menu_state();
     apply_capture_or_preview_region();
     set_status(std::format(L"Recording {}x{} @ {},{} target {} FPS | GIF: --", captureRect.width, captureRect.height,
                            captureRect.x, captureRect.y, settings.fps));
 }
 
 void MainWindow::stop_recording() {
+    stop_preview_playback();
+    decodedPreviewFrame_.reset();
+    previewPixels_.clear();
+    previewPausedTicks_ = 0;
     KillTimer(hwnd_, RecorderTimerId);
     recorder_.stop();
     recording_ = false;
@@ -700,6 +923,50 @@ void MainWindow::stop_recording() {
     else if (seconds > 0) set_status(std::format(L"Stopped | {:.2f}s | {:.1f} FPS captured | {} frames | {}",
         seconds, recorder_.captured_frames() / seconds, frames.size(),
         recorder_.audio().sampleRate ? L"System audio" : L"Silent"));
+    if (recorder_.state() == gifler::record::RecorderState::Failed ||
+        recorder_.state() == gifler::record::RecorderState::DiskLimitReached ||
+        recorder_.state() == gifler::record::RecorderState::MemoryLimitReached) {
+        set_status(L"Recording stopped: " + recorder_.last_error());
+    }
+}
+
+void MainWindow::calibrate_audio_level(bool reset) {
+    if (recording_ || saving_) return;
+    if (!reset && MessageBoxW(hwnd_, L"Pause other audio. Play two quiet reference tones to match the recording level?",
+                             L"Calibrate Recording Level", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK) return;
+    if (previewPlaying_) previewPausedTicks_ = preview_position_ticks();
+    stop_preview_playback();
+    update_menu_state();
+    if (reset) {
+        settings_.audioCalibrationDevice.clear();
+        settings_.audioLevelGain = 1;
+    } else {
+        set_status(L"Calibrating recording level...");
+        RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+        gifler::record::AudioLevelCalibration result;
+        {
+            struct WindowGuard {
+                HWND window;
+                HCURSOR cursor;
+                ~WindowGuard() { EnableWindow(window, TRUE); SetCursor(cursor); }
+            } guard{hwnd_, SetCursor(LoadCursorW(nullptr, IDC_WAIT))};
+            EnableWindow(hwnd_, FALSE);
+            result = gifler::record::calibrate_loopback_level();
+        }
+        if (!result.success) {
+            set_status(L"Recording-level calibration failed | Previous level retained");
+            MessageBoxW(hwnd_, result.error.c_str(), L"Audio Calibration", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        settings_.audioCalibrationDevice = gifler::win32::wide_to_utf8(result.deviceId);
+        settings_.audioLevelGain = result.gain;
+    }
+    recorder_.set_audio_calibration(gifler::win32::utf8_to_wide(settings_.audioCalibrationDevice), settings_.audioLevelGain);
+    preparedMediaPath_.clear();
+    save_preferences();
+    update_menu_state();
+    set_status(reset ? L"Recording level reset | Unity gain" :
+        std::format(L"Recording level calibrated | {:+.1f} dB | This audio device", 20 * std::log10(settings_.audioLevelGain)));
 }
 
 void MainWindow::toggle_preview_playback() {
@@ -710,23 +977,61 @@ void MainWindow::toggle_preview_playback() {
     }
 
     if (previewPlaying_) {
-        KillTimer(hwnd_, PreviewTimerId);
-        previewMode_ = false;
-        previewPlaying_ = false;
+        previewPausedTicks_ = preview_position_ticks();
+        stop_preview_playback();
         update_menu_state();
-        apply_capture_or_preview_region();
-        set_status(std::format(L"Playback stopped | {} frames | GIF: --", frames.size()));
+        set_status(std::format(L"Playback paused | {} frames", frames.size()));
         return;
     }
 
+    try {
+    previewTimeline_ = gifler::core::PlaybackTimeline(frames, recorder_.recorded_fps());
+    previewStartTicks_ = previewTimeline_.duration_ticks() > 0 ? previewPausedTicks_ % previewTimeline_.duration_ticks() : 0;
+    previewEpoch_ = std::chrono::steady_clock::now();
+    previewAudioErrorShown_ = false;
+    previewAudio_.set_volume(settings_.playbackVolume);
+    const bool audio = previewAudio_.start(recorder_.audio(), frames, previewStartTicks_);
     previewMode_ = true;
     previewPlaying_ = true;
-    previewFrameIndex_ = std::min(previewFrameIndex_, frames.size() - 1);
+    previewFrameIndex_ = previewTimeline_.frame_at(previewStartTicks_);
     update_menu_state();
     apply_capture_or_preview_region();
     update_preview_timer();
-    set_status(std::format(L"Playback running | {} frames | GIF: --", frames.size()));
+    if (importedSource_.empty()) {
+        set_status(audio ? L"Playback running | System audio" : L"Playback running | No system audio was recorded");
+    } else {
+        set_status(audio ? L"Playback running | Source audio" : L"Playback running | Silent");
+    }
     InvalidateRect(hwnd_, nullptr, FALSE);
+    } catch (...) {
+        stop_preview_playback();
+        set_status(L"Could not start playback. The recording remains available to save.");
+    }
+}
+
+void MainWindow::show_playback_volume() {
+    RECT anchor{};
+    HWND button = GetDlgItem(hwnd_, VolumeButton);
+    if (!button || !IsWindowVisible(button)) button = GetDlgItem(hwnd_, MoreButton);
+    GetWindowRect(button, &anchor);
+    volumePopup_.show(hwnd_, anchor, settings_.playbackVolume, [this](int volume, bool finished) {
+        settings_.playbackVolume = volume;
+        previewAudio_.set_volume(volume);
+        InvalidateRect(GetDlgItem(hwnd_, VolumeButton), nullptr, FALSE);
+        if (finished) save_preferences();
+    });
+}
+
+void MainWindow::stop_preview_playback() {
+    KillTimer(hwnd_, PreviewTimerId);
+    previewPlaying_ = false;
+    previewAudio_.stop();
+}
+
+std::int64_t MainWindow::preview_position_ticks() const {
+    if (const auto audio = previewAudio_.position_ticks()) return *audio;
+    return previewStartTicks_ + std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - previewEpoch_).count() / 100;
 }
 
 void MainWindow::save_recording() {
@@ -749,9 +1054,124 @@ void MainWindow::save_recording() {
     start_export(std::move(outputPath), false);
 }
 
+void MainWindow::open_video_file() {
+    std::array<wchar_t, 32768> path{};
+    OPENFILENAMEW picker{};
+    picker.lStructSize = sizeof(picker);
+    picker.hwndOwner = hwnd_;
+    picker.lpstrFile = path.data();
+    picker.nMaxFile = static_cast<DWORD>(path.size());
+    picker.lpstrTitle = L"Import video";
+    picker.lpstrFilter = L"Video files\0*.mp4;*.mov;*.mkv;*.webm;*.avi;*.m4v;*.wmv;*.mpg;*.mpeg;*.mts;*.m2ts;*.ts;*.flv\0All files\0*.*\0";
+    picker.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+    if (GetOpenFileNameW(&picker)) start_import(path.data());
+}
+
+void MainWindow::start_import(std::filesystem::path source) {
+    if (recording_ || saving_) return;
+    const auto directory = app_directory();
+    const auto ffmpeg = exporting::find_encoder(L"ffmpeg.exe", settings_.encoders.ffmpegPath, directory);
+    const auto ffprobe = ffmpeg ? exporting::find_encoder(L"ffprobe.exe", ffmpeg->parent_path() / L"ffprobe.exe", directory)
+                               : std::nullopt;
+    if (!ffmpeg || !ffprobe) {
+        set_status(L"Import needs ffmpeg.exe and ffprobe.exe on PATH or in Gifler’s encoders folder.");
+        return;
+    }
+    if (saveThread_.joinable()) saveThread_.join();
+    if (previewPlaying_) previewPausedTicks_ = preview_position_ticks();
+    stop_preview_playback();
+    hoveredControl_ = 0;
+    importedResult_.reset();
+    importError_.clear();
+    pendingImportPath_ = source;
+
+    importing_ = true;
+    begin_background_job(L"Importing video");
+    try {
+        record::VideoImportRequest request{std::move(source), *ffmpeg, *ffprobe};
+        request.progress = [window = hwnd_](int value) { PostMessageW(window, SaveProgressMessage, value, 0); };
+        request.canceled = [this] { return cancelExport_.load(); };
+        saveThread_ = std::thread([this, request = std::move(request)] {
+            try {
+                importedResult_ = record::import_video_file(request, importError_);
+            } catch (const record::RecordingDiskLimit&) {
+                importError_ = L"Not enough temporary disk space for the video.";
+            } catch (const std::exception& detail) {
+                OutputDebugStringA(detail.what());
+                importError_ = L"Could not import the video into temporary storage.";
+            } catch (...) {
+                importError_ = L"Could not import the video.";
+            }
+            PostMessageW(hwnd_, ImportCompleteMessage, 0, 0);
+        });
+    } catch (...) {
+        importing_ = false;
+        pendingImportPath_.clear();
+        end_background_job();
+        set_status(L"Could not start video import.");
+    }
+}
+
+void MainWindow::finish_import() {
+    if (saveThread_.joinable()) saveThread_.join();
+    importing_ = false;
+    if (cancelExport_ || !importedResult_) {
+        importedResult_.reset();
+        pendingImportPath_.clear();
+        end_background_job();
+        set_status(cancelExport_ ? L"Import canceled" : L"Import failed | " + importError_);
+        return;
+    }
+    auto clip = std::move(*importedResult_);
+    importedResult_.reset();
+    importedSource_ = std::move(pendingImportPath_);
+    ++recordingRevision_;
+    editedFrames_.clear();
+    preparedMediaPath_.clear();
+    preparedMediaFrameCount_ = 0;
+    preparedMediaFormat_ = -1;
+    previewPausedTicks_ = 0;
+    previewFrameIndex_ = 0;
+    decodedPreviewFrame_.reset();
+    previewPixels_.clear();
+    previewMode_ = true;
+    recorder_.load_recording(std::move(clip.frames), std::move(clip.audio), clip.fps);
+    end_background_job();
+    const auto& frames = recorder_.frame_store();
+    set_status(std::format(L"Imported | {:.2f}s | {} frames | {}", frames.total_duration_ticks() / 10'000'000.0,
+                           frames.frame_count(), importedSource_.filename().wstring()));
+}
+
+void MainWindow::begin_background_job(std::wstring label) {
+    cancelExport_ = false;
+    saveAttempt_ = 0;
+    saveAttemptCount_ = 0;
+    saveProgressLabel_ = std::move(label);
+    saving_ = true;
+    layout();
+    SendMessageW(saveProgress_, PBM_SETPOS, 0, 0);
+    ShowWindow(saveProgress_, SW_SHOWNA);
+    BringWindowToTop(saveProgress_);
+    RedrawWindow(saveProgress_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+    update_menu_state();
+    set_status(saveProgressLabel_ + L": 0%");
+}
+
+void MainWindow::end_background_job() {
+    saving_ = false;
+    layout();
+    ShowWindow(saveProgress_, SW_HIDE);
+    update_menu_state();
+}
+
 void MainWindow::start_export(std::filesystem::path outputPath, bool copyOperation) {
     const auto& frames = active_frames();
     if (frames.empty() || saving_) {
+        return;
+    }
+    std::error_code pathError;
+    if (!importedSource_.empty() && std::filesystem::equivalent(importedSource_, outputPath, pathError)) {
+        set_status(L"Choose a different output filename to keep the source video.");
         return;
     }
 
@@ -764,16 +1184,7 @@ void MainWindow::start_export(std::filesystem::path outputPath, bool copyOperati
     const bool gif = exportFormat == 0;
     const auto* framesToSave = &frames;
     const std::size_t frameCount = frames.size();
-    cancelExport_ = false;
-    saveProgressLabel_ = (copyOperation ? L"Copying " : L"Saving ") + media_format_name(exportFormat);
-    saving_ = true;
-    layout();
-    SendMessageW(saveProgress_, PBM_SETPOS, 0, 0);
-    ShowWindow(saveProgress_, SW_SHOWNA);
-    BringWindowToTop(saveProgress_);
-    RedrawWindow(saveProgress_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
-    update_menu_state();
-    set_status(saveProgressLabel_ + L": 0%");
+    begin_background_job((copyOperation ? L"Copying " : L"Saving ") + media_format_name(exportFormat));
 
     const HWND progressWindow = hwnd_;
     if (gif) {
@@ -784,6 +1195,9 @@ void MainWindow::start_export(std::filesystem::path outputPath, bool copyOperati
         target.displayTargetMb = settings_.target.displayTargetMb;
         target.internalSafetyTargetMb = settings_.target.internalSafetyTargetMb;
         request.progress = [progressWindow](int value) { PostMessageW(progressWindow, SaveProgressMessage, value, 0); };
+        request.attemptStarted = [progressWindow](std::size_t attempt, std::size_t count) {
+            PostMessageW(progressWindow, SaveAttemptMessage, static_cast<WPARAM>(attempt), static_cast<LPARAM>(count));
+        };
         saveThread_ = std::thread([this, framesToSave, frameCount, exportFormat, copyOperation,
                                    target, request = std::move(request)]() mutable {
             gifler::exporting::GifExportSummary summary{};
@@ -834,10 +1248,7 @@ void MainWindow::start_export(std::filesystem::path outputPath, bool copyOperati
         });
     }
     } catch (...) {
-        saving_ = false;
-        ShowWindow(saveProgress_, SW_HIDE);
-        layout();
-        update_menu_state();
+        end_background_job();
         set_status(L"Could not start export. The recording is still available; retry or choose a smaller recording.");
     }
 }
@@ -863,10 +1274,7 @@ void MainWindow::finish_save() {
         frameCount = saveResultFrameCount_;
     }
 
-    saving_ = false;
-    layout();
-    ShowWindow(saveProgress_, SW_HIDE);
-    update_menu_state();
+    end_background_job();
     if (success) {
         preparedMediaPath_ = outputPath;
         preparedMediaFrameCount_ = frameCount;
@@ -954,10 +1362,13 @@ void MainWindow::apply_edited_frames(std::vector<gifler::core::BgraFrame> frames
         set_status(L"Edit produced no frames | GIF: --");
         return;
     }
-    KillTimer(hwnd_, PreviewTimerId);
+    stop_preview_playback();
+    decodedPreviewFrame_.reset();
+    previewPixels_.clear();
+    previewPausedTicks_ = 0;
     editedFrames_ = std::move(frames);
     previewFrameIndex_ = 0;
-    previewMode_ = false;
+    previewMode_ = !importedSource_.empty();
     previewPlaying_ = false;
     preparedMediaPath_.clear();
     preparedMediaFrameCount_ = 0;
@@ -990,6 +1401,10 @@ bool MainWindow::selected_export_is_gif() const {
 
 std::filesystem::path MainWindow::prompt_save_path() const {
     wchar_t fileName[MAX_PATH]{};
+    if (!importedSource_.empty()) {
+        const auto name = importedSource_.stem().wstring() + L"-gifler";
+        if (name.size() < std::size(fileName)) std::copy(name.begin(), name.end(), fileName);
+    }
     const bool gif = selected_export_is_gif();
     const auto videoFormat = selected_video_format();
     const wchar_t* filter = L"GIF files (*.gif)\0*.gif\0All files (*.*)\0*.*\0";
@@ -1029,20 +1444,22 @@ std::filesystem::path MainWindow::app_directory() const {
 }
 
 gifler::exporting::GifExportRequest MainWindow::make_gif_request(std::filesystem::path outputPath) const {
-    gifler::exporting::EncoderPaths configured{};
+    gifler::exporting::EncoderPaths configured{settings_.encoders.ffmpegPath,
+        settings_.encoders.gifskiPath, settings_.encoders.gifsiclePath};
     auto encoders = gifler::exporting::discover_encoders(configured, app_directory());
 
     gifler::exporting::GifExportRequest request{};
     request.outputPath = std::move(outputPath);
     request.requestedFps = recorder_.recorded_fps();
     request.ffmpegPath = encoders.ffmpeg;
+    request.outputPercent = settings_.outputPercent;
     request.gifskiPath = encoders.gifski;
     request.gifsiclePath = encoders.gifsicle;
     return request;
 }
 
 gifler::exporting::VideoExportRequest MainWindow::make_video_request(std::filesystem::path outputPath) const {
-    gifler::exporting::EncoderPaths configured{};
+    gifler::exporting::EncoderPaths configured{settings_.encoders.ffmpegPath};
     auto encoders = gifler::exporting::discover_encoders(configured, app_directory());
 
     gifler::exporting::VideoExportRequest request{};
@@ -1050,6 +1467,8 @@ gifler::exporting::VideoExportRequest MainWindow::make_video_request(std::filesy
     request.outputPath = std::move(outputPath);
     request.requestedFps = recorder_.recorded_fps();
     request.ffmpegPath = encoders.ffmpeg;
+    if (!active_frames().empty())
+        request.width = core::output_pixels(active_frames().front().width, settings_.outputPercent);
     request.targetMb = settings_.target.displayTargetMb;
     if (recorder_.audio().sampleRate) request.audio = &recorder_.audio();
     request.quality = 75;
@@ -1065,10 +1484,66 @@ void MainWindow::update_preview_timer() {
         return;
     }
     previewFrameIndex_ = std::min(previewFrameIndex_, frames.size() - 1);
-    SetTimer(hwnd_, PreviewTimerId, static_cast<UINT>(duration_ticks_to_timer_ms(frames[previewFrameIndex_].durationTicks)), nullptr);
+    SetTimer(hwnd_, PreviewTimerId, 10, nullptr);
 }
 
-void MainWindow::paint_preview_frame(HDC dc) {
+void MainWindow::set_screenshot_hotkey(bool active) {
+    if (active == screenshotHotkeyRegistered_) return;
+    if (active) {
+        screenshotHotkeyRegistered_ = RegisterHotKey(hwnd_, ScreenshotHotkeyId, MOD_NOREPEAT, VK_SNAPSHOT) != FALSE;
+    } else {
+        UnregisterHotKey(hwnd_, ScreenshotHotkeyId);
+        screenshotHotkeyRegistered_ = false;
+    }
+}
+
+void MainWindow::start_screenshot(std::filesystem::path directory) {
+    if (screenshotThread_.joinable()) return;
+    try {
+        gifler::core::BgraFrame frame;
+        if (previewMode_) {
+            frame = win32::screenshot_pixels(viewfinder_client_rect(), [this](HDC dc) {
+                RECT client{};
+                GetClientRect(hwnd_, &client);
+                paint_chrome(dc, client);
+                return paint_preview_frame(dc);
+            });
+        } else {
+            frame = win32::screenshot_pixels(current_capture_rect());
+        }
+        if (frame.empty()) {
+            show_screenshot_notice(L"Screenshot capture failed", false);
+            return;
+        }
+        screenshotResult_.clear();
+        screenshotThread_ = std::thread([this, window = hwnd_, percent = settings_.outputPercent,
+                                         frame = std::move(frame), directory = std::move(directory)] {
+            try {
+                screenshotResult_ = win32::save_screenshot_png(frame, directory, percent);
+            } catch (...) {
+                screenshotResult_.clear();
+            }
+            PostMessageW(window, ScreenshotCompleteMessage, 0, 0);
+        });
+    } catch (...) {
+        show_screenshot_notice(L"Screenshot capture failed", false);
+    }
+}
+
+void MainWindow::show_screenshot_notice(const wchar_t* label, bool clickable) {
+    const auto notice = GetDlgItem(hwnd_, ScreenshotNotice);
+    SetWindowTextW(notice, label);
+    EnableWindow(notice, clickable);
+    screenshotNoticeVisible_ = true;
+    RECT client{};
+    GetClientRect(hwnd_, &client);
+    layout_chrome(client.right, client.bottom);
+    InvalidateRect(notice, nullptr, FALSE);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    SetTimer(hwnd_, ScreenshotNoticeTimerId, 12'000, nullptr);
+}
+
+bool MainWindow::paint_preview_frame(HDC dc) {
     const auto viewfinder = viewfinder_client_rect();
     const auto& frames = active_frames();
     if (frames.empty()) {
@@ -1076,19 +1551,31 @@ void MainWindow::paint_preview_frame(HDC dc) {
         InflateRect(&vf, -scaled(12), -scaled(12));
         const std::wstring text = L"No recording";
         DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &vf, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-        return;
+        return false;
     }
 
     previewFrameIndex_ = std::min(previewFrameIndex_, frames.size() - 1);
     const auto& frame = frames[previewFrameIndex_];
     if (frame.empty()) {
-        return;
+        return false;
+    }
+
+    if (decodedPreviewFrame_ != previewFrameIndex_) {
+        try {
+            if (frame.storedPixels) frame.storedPixels->read(previewPixels_);
+            else previewPixels_ = frame.pixels;
+            decodedPreviewFrame_ = previewFrameIndex_;
+        } catch (...) {
+            stop_preview_playback();
+            set_status(L"Could not read a preview frame from temporary storage.");
+            return false;
+        }
     }
 
     RECT vf{viewfinder.left(), viewfinder.top(), viewfinder.right(), viewfinder.bottom()};
     const int destW = vf.right - vf.left;
     const int destH = vf.bottom - vf.top;
-    const double scale = std::max(static_cast<double>(destW) / static_cast<double>(frame.width),
+    const double scale = std::min(static_cast<double>(destW) / static_cast<double>(frame.width),
                                   static_cast<double>(destH) / static_cast<double>(frame.height));
     const int drawW = std::max(1, static_cast<int>(static_cast<double>(frame.width) * scale));
     const int drawH = std::max(1, static_cast<int>(static_cast<double>(frame.height) * scale));
@@ -1108,9 +1595,10 @@ void MainWindow::paint_preview_frame(HDC dc) {
 
     SetStretchBltMode(dc, HALFTONE);
     SetBrushOrgEx(dc, 0, 0, nullptr);
-    StretchDIBits(dc, drawX, drawY, drawW, drawH, 0, 0, frame.width, frame.height, frame.pixels.data(), &info, DIB_RGB_COLORS,
-                  SRCCOPY);
+    const int drawn = StretchDIBits(dc, drawX, drawY, drawW, drawH, 0, 0, frame.width, frame.height,
+                                   previewPixels_.data(), &info, DIB_RGB_COLORS, SRCCOPY);
     RestoreDC(dc, -1);
+    return drawn != 0 && drawn != GDI_ERROR;
 }
 
 int MainWindow::selected_fps() const {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <filesystem>
 #include <functional>
 #include <optional>
@@ -40,7 +41,9 @@ struct GifExportRequest {
     int maxColors = 256;
     GifDitherMode dither = GifDitherMode::Sierra2_4A;
     std::function<void(int)> progress{};
+    std::function<void(std::size_t, std::size_t)> attemptStarted{};
     std::function<bool()> canceled{};
+    int outputPercent = 100;
 };
 
 struct TargetSizeOptions {

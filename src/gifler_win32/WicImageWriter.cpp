@@ -1,4 +1,5 @@
 #include "gifler_win32/WicImageWriter.h"
+#include "gifler_core/Settings.h"
 
 #include "gifler_win32/Win32Util.h"
 
@@ -8,7 +9,7 @@
 namespace gifler::win32 {
 
 bool save_bgra_frame_as_png(const gifler::core::BgraFrame& frame, const std::filesystem::path& outputPath,
-                            std::wstring* error) {
+                            std::wstring* error, int percent) {
     if (frame.empty()) {
         if (error != nullptr) {
             *error = L"Cannot write an empty BGRA frame.";
@@ -74,16 +75,27 @@ bool save_bgra_frame_as_png(const gifler::core::BgraFrame& frame, const std::fil
         hr = frameEncode->Initialize(propertyBag.Get());
     }
     if (SUCCEEDED(hr)) {
-        hr = frameEncode->SetSize(static_cast<UINT>(frame.width), static_cast<UINT>(frame.height));
+        hr = frameEncode->SetSize(core::output_pixels(frame.width, percent), core::output_pixels(frame.height, percent));
     }
     WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
     if (SUCCEEDED(hr)) {
         hr = frameEncode->SetPixelFormat(&format);
     }
     if (SUCCEEDED(hr)) {
-        hr = frameEncode->WritePixels(static_cast<UINT>(frame.height), static_cast<UINT>(frame.stride),
-                                      static_cast<UINT>(frame.pixels.size()),
-                                      reinterpret_cast<BYTE*>(const_cast<std::byte*>(frame.pixels.data())));
+        const gifler::core::FramePixelView pixels(frame);
+        auto* data = reinterpret_cast<BYTE*>(const_cast<std::byte*>(pixels.data()));
+        if (percent == 100) {
+            hr = frameEncode->WritePixels(frame.height, frame.stride, static_cast<UINT>(pixels.size()), data);
+        } else {
+            Microsoft::WRL::ComPtr<IWICBitmap> source;
+            Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
+            hr = factory->CreateBitmapFromMemory(frame.width, frame.height, GUID_WICPixelFormat32bppBGRA,
+                                                  frame.stride, static_cast<UINT>(pixels.size()), data, &source);
+            if (SUCCEEDED(hr)) hr = factory->CreateBitmapScaler(&scaler);
+            if (SUCCEEDED(hr)) hr = scaler->Initialize(source.Get(), core::output_pixels(frame.width, percent),
+                core::output_pixels(frame.height, percent), WICBitmapInterpolationModeHighQualityCubic);
+            if (SUCCEEDED(hr)) hr = frameEncode->WriteSource(scaler.Get(), nullptr);
+        }
     }
     if (SUCCEEDED(hr)) {
         hr = frameEncode->Commit();

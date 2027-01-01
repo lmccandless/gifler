@@ -67,8 +67,9 @@ public:
     }
 
     void delete_even_frames() {
-        for (std::size_t i = 0; i < frameCount_; i += 2) {
-            deleted_[i] = true;
+        const auto included = included_indices();
+        for (std::size_t position = 1; position < included.size(); position += 2) {
+            deleted_[included[position]] = true;
         }
     }
 

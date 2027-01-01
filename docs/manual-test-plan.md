@@ -1,5 +1,93 @@
 # Manual Test Plan
 
+## PNG Screenshots
+
+- In More > Output size, select 50%. Check a 640 x 360 viewfinder produces
+  a 320 x 180 PNG. With No limit, save and copy a 640 x 360 clip at 50%,
+  then 100%, and verify the files are 320 x 180 and 640 x 360 respectively.
+  Try Custom at 125%, restart, verify persistence and reset to Original.
+- Focus Gifler by clicking its header, then press Print Screen.
+  Verify that a PNG appears under Pictures/Gifler/Screenshots with the viewfinder
+  bounds and no toolbar or dialog. Repeat on a second monitor and during recording.
+- Focus another app and press Print Screen. Verify Windows handles the key and
+  Gifler does not save a screenshot. Return focus and verify Print Screen works again.
+- Click Screenshot captured and verify Explorer selects the PNG. Repeat in a
+  narrow window with the compact PNG button, and after the notice expires using
+  More > Show latest screenshot.
+- Capture a paused video preview and check the frame and letterboxing. Save a
+  second PNG and verify both files remain.
+
+## Pause And Resume Recording
+
+- Capture moving content with system audio enabled. Pause, change what is on
+  screen and playing, wait several seconds, then resume. Repeat and stop while
+  paused. Review the clip and export MP4. Each pause should be skipped in both
+  tracks, with audio still synchronized after each resume.
+- Repeat in the narrowest viewfinder and at 150% DPI. Pause/Resume and Stop must
+  remain available throughout recording. Pause must be disabled when no recording
+  is active. Check that the viewfinder remains click-through while paused.
+
+## Audio Level Parity
+
+- Pause other audio and choose More > Calibrate recording level. Cancel the prompt
+  and confirm the previous calibration remains unchanged. Accept it, hear the two
+  quiet reference frequencies, and confirm the measured correction is saved. Neither
+  Windows endpoint volume nor another application's volume may change.
+- Record known stereo audio, preview at 100%, and export MP4 at 44.1/48 kHz and WebM.
+  Compare reference RMS/peak levels, including quiet scenes and transients. Correction
+  must be identical in preview and export, applied once, and leave source samples intact.
+- Reset recording level and verify unity gain, recording retention, and Copy-cache
+  invalidation. Recalibrate, restart, and confirm persistence. Switching to another
+  endpoint must not apply the first device's gain. Recalibrate after interface mixer,
+  monitor-level, or driver changes. Devices with nonlinear processing need a manual
+  listening check; calibration rejects inconsistent stereo/frequency measurements.
+- `scripts/run-tests.ps1` covers gain math, integer/float formats, clipping, immutable
+  samples, device binding, settings validation, and preview/WAV parity without hardware.
+  `scripts/run-export-smoke.ps1` decodes synthetic calibrated AAC/Opus and checks RMS
+  within 0.3 dB. `scripts/run-audio-level-smoke.ps1` plays quiet tones and checks a real
+  device round trip within 1 dB. Its optional `-Calibrate -SaveCalibration` explicitly
+  updates the user's per-device calibration; the default only verifies saved calibration.
+
+## Recording Storage, Playback, And Cursor Alpha
+
+- Save and Copy a motion-heavy GIF whose full-size encoding exceeds its selected
+  maximum. Verify overall progress never resets and the attempt counter is bounded
+  by 12. Export must reach smaller dimensions/FPS, preserve the full clip duration,
+  and either finish under the budget or report one failure without restarting.
+  Cancel during a retry and verify the recording remains available. No limit must
+  retain the original dimensions/FPS. Copy immediately after Save must reuse the
+  prepared GIF rather than encode again.
+- Record continuous motion at 1080p for at least one minute at 30/60 FPS. Recording
+  must continue beyond 4 GiB of raw frames while RAM remains bounded. Stop, preview,
+  edit, Save, and Copy as MP4 with a 20 MB maximum; verify the complete duration and
+  audio are retained. Smaller compressed files are valid; the limit is not a minimum.
+- Exercise an explicitly limited temporary-storage fixture or an isolated small
+  test volume; do not fill the user's system disk. Disk exhaustion must stop cleanly
+  and preserve accepted frames. Start another recording and confirm warnings reset.
+- Play a clip containing moving content and system audio. Check that no white frame
+  appears between video frames, including after resizing and at mixed DPI settings.
+  Pause must retain the image and resume without losing A/V synchronization. Let the
+  clip loop several times and verify audio loops with it. Repeat after trim/deletions.
+- Adjust Playback volume through its speaker button and More menu: test 0%, 35%, and
+  100%, dragging, keyboard operation, narrow windows, and persistence after restart.
+  Muting preview must not alter the exported audio or other applications' volume.
+- Test changing/unplugging the output device and a recording with system audio off.
+  Playback must show an actionable error or silent-clip status, not crash.
+- Enable cursor capture and move the text-selection and crosshair cursors over a
+  nonblack background. Export GIF and animated WebP; confirm the cursor and the
+  background under its entire bounding box remain opaque, including at capture
+  edges. Repeat with cursor capture disabled.
+- In the editor, Delete Even must keep displayed frame 1 and remove displayed
+  frames 2, 4, 6. Repeat after trimming or deleting a frame, then repeat Delete Even
+  again to halve the currently included frames rather than doing nothing.
+- Automated offscreen GDI, allocation-failure, disk-spool lifetime/full-disk,
+  1080p bounded-RAM, playback-timing/audio-splice, memory-limit, and editor-model
+  regressions run with `scripts/run-tests.ps1`. Native timer/button coverage runs
+  with `scripts/run-ui-smoke.ps1`; decoded GIF alpha coverage runs with
+  `scripts/run-export-smoke.ps1`. `scripts/run-playback-smoke.ps1` tests real WASAPI
+  rendering, the device clock, recorded endpoint format, volume/mute, and resume
+  without emitting a test sound. Audible quality and long-run lip-sync remain manual.
+
 ## S01 Window Hole
 
 - App launches topmost.
@@ -176,3 +264,27 @@
 - Repeat with MP4 audio rate set to 44.1 kHz and 48 kHz; compare audio continuity and lip-sync. Capture must continue using the native device rate.
 - Check a very wide capture, a portrait capture, and a short clip: padding must not crop content; short clips should last at least half a second. A clip over 140 seconds must show the preset limit rather than silently truncate.
 - Verify regular MP4 still exports high/custom FPS and WebM/WebP continue working independently of the MP4 preset/audio setting.
+
+# Import an Existing Video
+
+- Drop a video onto the toolbar. Check that progress appears in the main window and the first imported frame fills the preview when import completes. Confirm that format and size target carry over from the toolbar.
+- Repeat through **More > Import video...**. Try a Unicode filename with spaces, a rotated phone clip, a variable-rate clip, a silent clip, and an audio-only or unreadable file. Try import with either FFmpeg executable absent.
+- Use Play and the playback-volume control. Use More > Edit to trim and apply a range, then verify that playback and export include the matching audio.
+- Select MP4 Social / X and 10 MB in the normal format menu. Verify Save produces a valid file under the target and Copy puts the selected format on the clipboard. Repeat with the other formats.
+- Cancel or fail an import while a recording or imported clip is loaded. Verify the previous clip still plays and saves. Try exporting to the source filename and verify that Gifler asks for another name. Start a new recording and verify the click-through capture region returns.
+
+# First Frame and Capture Toggles
+
+## Ctrl-Drag Window Fit
+
+- Hold Ctrl while dragging Gifler by its top bar; release the mouse over another window while Ctrl remains held. The capture hole fits the target's visible outer bounds, including its title bar when there is space. The previous aspect-ratio lock is cleared.
+- This is a one-time fit, not ongoing window tracking. Normal dragging, resizing, and canceling a drag with Escape must not snap. Recording and export must not allow retargeting.
+- Test overlapping windows, Gifler's own editor, hidden/minimized windows, and the desktop. Gifler's own windows and desktop surfaces must not be selected.
+- Test mixed-DPI monitors and negative screen coordinates. The capture hole must align in physical pixels. At screen edges or for maximized windows, the captured area is clipped enough to keep Gifler's toolbar and frame inside the monitor work area.
+
+- Start a fresh recording over a visible, moving test pattern. Repeat after using preview. The first editor thumbnail and exported GIF must show the captured pattern, not the old preview or an uninitialized black surface.
+- Delete the first frame twice. Each deletion must remove a different thumbnail and select the next remaining image. Apply, reopen, and export; the first remaining image must stay unchanged. Reset restores all original frames.
+- Record a genuinely black scene: valid black frames must not be silently discarded.
+- Resize the top bar at 100%, 125%, 150%, and 200% DPI. Mouse and speaker toggles appear together when space permits and remain available under More when hidden. Active toggles have a highlighted icon and underline. Both settings persist and cannot change during recording or export.
+- Hover each visible toolbar button. Its action appears left-aligned in the top status area immediately after the buttons (for example, "Copy to clipboard" and "Capture mouse: on") without creating a tooltip window. Moving away restores the right-aligned recording, export, resolution, and audio status text.
+- The capture startup guard follows [DXGI desktop-versus-pointer update metadata](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/ns-dxgi1_2-dxgi_outdupl_frame_info); GPU-specific startup behavior still requires this live desktop check.

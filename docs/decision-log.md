@@ -1,5 +1,28 @@
 # Decision Log
 
+## 2026-11-10
+
+### Calibrate Device-Specific Loopback Attenuation
+
+Decision: Add explicit two-frequency stereo calibration using a private, nonpersistent
+unity-volume reference session. Store its measured gain against the Windows endpoint
+ID. Keep original samples unchanged and apply the same bounded, clipping-safe gain
+in the preview reader and WAV preparation for MP4/WebM. Other endpoints default to
+unity. Reset and recalibration invalidate prepared export caches.
+
+Reason: On the current Forte endpoint, a direct WASAPI reference and Gifler preview
+both returned roughly 25 dB below the generated signal even with endpoint, session,
+channel, and stream volumes at unity. A measured per-device correction restores
+source level without a global hard-coded boost or arbitrary peak normalization.
+Calibration samples both channels at 997/1733 Hz and rejects inconsistent/noisy data.
+
+Impact: No new production dependency, global volume change, or Windows audio-policy
+change. The reference session opts itself out of ducking and never alters another
+session. Recalibration is necessary after changes to an interface's mixer/monitor
+configuration or driver. The current Forte calibration is about +25 dB; Debug and
+Release round-trip checks were within 0.5 dB. Decoded AAC/Opus RMS differences were
+below 0.06 dB in the synthetic gain-parity regression.
+
 Record every technical decision that affects product architecture, portability, executable size, or user-visible behavior.
 
 ## Template
@@ -269,3 +292,55 @@ Alternatives considered: Keeping synchronous export and adding only an indetermi
 Impact on size/portability: No new dependency. The implementation uses Win32 pipes and the existing external FFmpeg adapter.
 
 Follow-up: Add cancellation and FFmpeg machine-readable progress if exports gain settings that perform substantial work after all input frames have been consumed.
+
+### Spill recording pixels to lossless temporary storage
+
+Decision: Store accepted frame pixels in a shared, delete-on-close temporary file,
+using the Windows XPRESS Compression API when it reduces size. Frames retain only
+metadata and a reference to their stored pixels. Preview, editing, PNG materialization,
+and encoder streaming read one frame at a time. Keep a bounded capture queue and
+resident metadata budget; stop safely on actual disk exhaustion.
+
+Reason: A 512 MiB raw-frame cap stopped ordinary video recordings after a few seconds,
+even though their compressed MP4 was tiny. Raising that cap only postpones exhaustion.
+Shared file-backed pixels also avoid full-clip copies when opening/applying an editor.
+
+Impact on size/portability: Cabinet.lib links to Windows' built-in compression service,
+not a bundled third-party binary or encoder. XPRESS prioritizes speed and low resource
+use; see [Windows Compression API](https://learn.microsoft.com/en-us/windows/win32/cmpapi/using-the-compression-api).
+Temporary files disappear after the last recording/editor/export reference closes.
+
+### Buffer preview painting and render recorded audio
+
+Decision: Draw the complete preview to a reusable GDI back buffer and present it with
+one blit. Use recorded frame durations and the WASAPI audio clock for playback timing.
+Render audio through a bounded endpoint buffer, splice edited intervals, and expose
+a persistent native volume slider using per-stream volume, independent of export.
+
+Reason: Filling the visible preview white before drawing a frame caused flashing.
+The previous Play command only advanced images; it never played the captured audio.
+
+Impact on size/portability: Uses existing Windows audio/COM and common-control APIs;
+no new external package, runtime, or encoder dependency.
+
+## 2026-11-04
+
+### Bound GIF size targeting across resolution and frame rate
+
+Decision: Replace the Cartesian product of GIF settings with six decreasing
+resolution/FPS/quality levels. Interleave gifski and FFmpeg at each level, for at
+most twelve distinct attempts, so every enabled encoder reaches the configured
+safety floors. No limit keeps source dimensions/FPS and only falls back to another
+encoder. Report one monotonic progress value and an explicit attempt counter.
+
+Reason: The exporter stopped after twelve entries in a much larger plan, usually
+before any downscaling. Repeated progress resets appeared to restart Save/Copy,
+and the size limit could fail despite viable smaller candidates later in the plan.
+
+Verification: Planner regressions fail on the previous ordering. Real-encoder
+coverage checks budget-constrained output and duration, monotonic progress, retry
+cancellation, missing-gifski fallback, and an unreachable budget terminating without
+partial output. Native UI coverage checks cached and uncached GIF Copy completion.
+
+Impact on size/portability: No new dependency or encoder binary. Existing recording
+data and selected size limits are unchanged.

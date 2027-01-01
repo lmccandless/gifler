@@ -5,8 +5,10 @@
 #include "gifler_record/BoundedFrameQueue.h"
 #include "gifler_record/InMemoryFrameStore.h"
 #include "gifler_record/LoopbackAudio.h"
+#include "gifler_record/RecordingTimeline.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -21,14 +23,21 @@ enum class RecorderState {
     Paused,
     Stopping,
     Completed,
+    MemoryLimitReached,
+    DiskLimitReached,
     Failed
 };
 
 struct RecorderSettings {
     int fps = 10;
     std::size_t queueCapacity = 8;
+    std::size_t maxRecordingBytes = 4ull * 1024 * 1024 * 1024;
+    bool useDiskStorage = true;
+    std::uint64_t maxRecordingDiskBytes = 0;
     bool captureCursor = true;
     bool captureAudio = false;
+    std::wstring audioCalibrationDevice;
+    double audioLevelGain = 1;
 };
 
 class RecorderSession {
@@ -41,7 +50,11 @@ public:
     void start_synthetic(RecorderSettings settings, int width, int height);
     void start_dxgi(RecorderSettings settings, gifler::core::PixelRect captureRect);
     void start_dxgi(RecorderSettings settings, std::function<gifler::core::PixelRect()> captureRectProvider);
+    bool pause();
+    bool resume();
     void stop();
+    void load_recording(InMemoryFrameStore frames, gifler::core::AudioRecording audio, int fps);
+    void set_audio_calibration(const std::wstring& deviceId, double gain);
 
     [[nodiscard]] RecorderState state() const noexcept { return state_.load(); }
     [[nodiscard]] const InMemoryFrameStore& frame_store() const noexcept { return store_; }
@@ -53,11 +66,18 @@ public:
 
 private:
     void prepare_start(RecorderSettings settings);
-    void start_recording_worker(std::shared_ptr<BoundedFrameQueue<gifler::core::BgraFrame>> queue);
+    void start_recording_worker(std::shared_ptr<BoundedFrameQueue<gifler::core::BgraFrame>> queue, RecorderSettings settings);
+    void capture_frames(BoundedFrameQueue<gifler::core::BgraFrame>& queue, int fps,
+        const std::function<bool(gifler::core::BgraFrame&, std::wstring&)>& capture);
+    void request_stop();
     void set_last_error(std::wstring error);
 
     std::atomic<RecorderState> state_ = RecorderState::Idle;
     std::atomic<bool> stopRequested_ = false;
+    std::mutex captureMutex_;
+    std::condition_variable captureChanged_;
+    std::int64_t epoch_ = 0;
+    RecordingTimeline timeline_;
     std::shared_ptr<BoundedFrameQueue<gifler::core::BgraFrame>> queue_{};
     std::thread captureThread_{};
     std::thread recordingThread_{};
